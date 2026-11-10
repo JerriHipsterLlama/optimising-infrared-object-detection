@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -35,9 +36,6 @@ def _validate_pruning(config: Mapping[str, Any]) -> tuple[list[str], int, list[f
         raise ValueError("pruning.cluster_size must be a positive integer")
     if pruning.get("importance") != "minimum_weight":
         raise ValueError("pruning.importance must be 'minimum_weight'")
-    drop = pruning.get("allowed_map50_95_drop")
-    if not isinstance(drop, (int, float)) or isinstance(drop, bool) or drop < 0:
-        raise ValueError("pruning.allowed_map50_95_drop must be non-negative")
     return layers, cluster_size, _validate_prune_ratios(pruning.get("prune_ratios"))
 
 
@@ -60,7 +58,6 @@ def load_pruning_config(path: str | Path) -> dict[str, Any]:
 
 def planned_pruning_variants(config: Mapping[str, Any]) -> list[dict[str, Any]]:
     layers, cluster_size, ratios = _validate_pruning(config)
-    pruning = config["pruning"]
     return [
         {
             "variant_id": f"cluster-{cluster_size}-ratio-{ratio:g}",
@@ -68,8 +65,7 @@ def planned_pruning_variants(config: Mapping[str, Any]) -> list[dict[str, Any]]:
             "candidate_layers": layers,
             "cluster_size": cluster_size,
             "prune_ratio": ratio,
-            "allowed_map50_95_drop": float(pruning["allowed_map50_95_drop"]),
-            "importance": pruning["importance"],
+            "importance": config["pruning"]["importance"],
             "status": "planned",
             "error": None,
         }
@@ -99,6 +95,98 @@ def _load_yolo_checkpoint(checkpoint_path: Path) -> Any:
     from ultralytics import YOLO
 
     return YOLO(str(checkpoint_path))
+
+
+def _load_faster_rcnn_checkpoint(checkpoint_path: Path, config: Mapping[str, Any]) -> Any:
+    from infrared_detection.evaluation.faster_rcnn_single_layer_screening import make_adapters
+
+    model_config = config["model"].get("config")
+    dataset_root = config.get("data", {}).get("dataset_root")
+    if not isinstance(model_config, str) or not isinstance(dataset_root, str):
+        raise ValueError("Faster R-CNN pruning requires model.config and data.dataset_root.")
+    settings = {
+        "model": {"config": str(_resolve_repo_path(model_config))},
+        "data": {"dataset_root": str(_resolve_repo_path(dataset_root))},
+        "runtime": {"device": config.get("runtime", {}).get("device", "cpu")},
+    }
+    return make_adapters(settings).load_model(checkpoint_path).model
+
+
+def _build_faster_rcnn_pruned_checkpoint(
+    config: Mapping[str, Any], source_checkpoint: Path, output_dir: Path, selected_ratio: float,
+    layers: list[str], cluster_size: int,
+) -> Path:
+    import torch
+    import torch_pruning as tp
+    from torch import nn
+
+    from infrared_detection.compression.pruning.dependency_graph import build_faster_rcnn_dependency_graph
+    from infrared_detection.compression.pruning.unit_discovery import (
+        _dependency_operations, _has_coupled_output, _has_unresolved_dependency_target,
+    )
+    from infrared_detection.compression.pruning.yolo_pruner import synchronize_module_channel_metadata
+
+    model = _load_faster_rcnn_checkpoint(source_checkpoint, config).eval()
+    image_size = int(config.get("experiment", {}).get("image_size", 336))
+    if image_size <= 0:
+        raise ValueError("experiment.image_size must be positive")
+    before = {"parameter_count": _parameter_count(model), "serialized_bytes": source_checkpoint.stat().st_size}
+    planned_clusters: dict[str, list[int]] = {}
+    skipped_layers: list[str] = []
+    for layer in layers:
+        module = dict(model.named_modules()).get(layer)
+        if not isinstance(module, nn.Conv2d):
+            raise ValueError(f"Configured prune target {layer!r} is not a prunable Conv2d module.")
+        clusters_to_remove = int(module.out_channels * selected_ratio) // cluster_size
+        if clusters_to_remove <= 0:
+            planned_clusters[layer] = []
+            skipped_layers.append(layer)
+            continue
+        scores = minimum_weight_scores(module)
+        specs = plan_low_importance_clusters(
+            {layer: scores}, cluster_size, set(), max_clusters_per_layer=clusters_to_remove,
+        )
+        prune_indices = [index for spec in specs for index in spec.prune_indices]
+        if len(prune_indices) != clusters_to_remove * cluster_size or len(prune_indices) >= module.out_channels:
+            raise ValueError(f"Could not plan complete low-importance clusters for {layer!r}.")
+        parameter = next(model.parameters())
+        example = torch.zeros(3, image_size, image_size, device=parameter.device, dtype=parameter.dtype)
+        dependency = build_faster_rcnn_dependency_graph(model, example)
+        group = dependency.graph.get_pruning_group(module, tp.prune_conv_out_channels, idxs=prune_indices)
+        if not dependency.graph.check_pruning_group(group):
+            raise ValueError(f"Dependency graph rejected pruning group for {layer!r}.")
+        operations = _dependency_operations(model, group)
+        if _has_unresolved_dependency_target(operations) or _has_coupled_output(model, layer, operations):
+            raise ValueError(f"Pruning {layer!r} would change a coupled or unresolved output layer.")
+        group.prune()
+        synchronize_module_channel_metadata(model)
+        planned_clusters[layer] = prune_indices
+    if not any(planned_clusters.values()):
+        raise ValueError("Configured prune ratio produces no complete clusters for any candidate layer.")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_checkpoint = output_dir / f"pruned_cluster{cluster_size}_ratio{selected_ratio:g}.pt"
+    torch.save({"screening_model": model.cpu().eval()}, output_checkpoint)
+    reloaded = _load_faster_rcnn_checkpoint(output_checkpoint, config)
+    after = {"parameter_count": _parameter_count(reloaded), "serialized_bytes": output_checkpoint.stat().st_size}
+    if after["parameter_count"] >= before["parameter_count"]:
+        raise ValueError("Structured pruning did not reduce parameter count.")
+    (output_dir / "pruning_summary.json").write_text(
+        json.dumps({
+            "source_checkpoint": str(source_checkpoint),
+            "candidate_layers": layers,
+            "cluster_size": cluster_size,
+            "selected_ratio": selected_ratio,
+            "prune_ratios": config["pruning"]["prune_ratios"],
+            "importance": config["pruning"]["importance"],
+            "prune_indices": planned_clusters,
+            "skipped_layers": skipped_layers,
+            "before": before,
+            "after": after,
+        }, indent=2),
+        encoding="utf-8",
+    )
+    return output_checkpoint
 
 
 def _unwrap_model(model: Any) -> Any:
@@ -131,6 +219,14 @@ def build_pruned_checkpoint(
     source_checkpoint = _resolve_repo_path(source_value)
     if not source_checkpoint.is_file():
         raise FileNotFoundError(f"Dense model checkpoint does not exist: {source_checkpoint}")
+
+    architecture = config["model"].get("architecture", "yolov8n")
+    if architecture == "faster_rcnn_resnet34":
+        return _build_faster_rcnn_pruned_checkpoint(
+            config, source_checkpoint, output_dir, selected_ratio, layers, cluster_size,
+        )
+    if not str(architecture).startswith("yolo"):
+        raise ValueError(f"Unsupported cluster-pruning architecture: {architecture!r}")
 
     model_wrapper = _load_yolo_checkpoint(source_checkpoint)
     model = _unwrap_model(model_wrapper)
@@ -177,7 +273,7 @@ def build_pruned_checkpoint(
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    output_checkpoint = output_dir / "pruned.pt"
+    output_checkpoint = output_dir / f"pruned_cluster{cluster_size}_ratio{selected_ratio:g}.pt"
     save = getattr(model_wrapper, "save", None)
     if not callable(save):
         raise RuntimeError("Structured-pruned checkpoint requires a save-capable model wrapper.")
@@ -200,7 +296,6 @@ def build_pruned_checkpoint(
                 "cluster_size": cluster_size,
                 "selected_ratio": selected_ratio,
                 "prune_ratios": ratios,
-                "allowed_map50_95_drop": float(pruning["allowed_map50_95_drop"]),
                 "importance": pruning["importance"],
                 "prune_indices": planned_clusters,
                 "skipped_layers": skipped_layers,
@@ -212,6 +307,40 @@ def build_pruned_checkpoint(
         encoding="utf-8",
     )
     return output_checkpoint
+
+
+def export_pruned_checkpoint(checkpoint_path: Path, config: Mapping[str, Any]) -> Path:
+    """Export a saved pruned detector beside its checkpoint."""
+    architecture = config["model"].get("architecture", "yolov8n")
+    output_path = checkpoint_path.with_suffix(".onnx")
+    source_hash_path = Path(f"{output_path}.source.sha256")
+    source_hash_path.unlink(missing_ok=True)
+    if architecture == "faster_rcnn_resnet34":
+        import torch
+
+        model = _load_faster_rcnn_checkpoint(checkpoint_path, config).eval()
+        parameter = next(model.parameters())
+        image_size = int(config["experiment"]["image_size"])
+        dummy = torch.zeros(1, 3, image_size, image_size, device=parameter.device, dtype=parameter.dtype)
+        torch.onnx.export(
+            model, dummy, str(output_path), opset_version=14, dynamo=False,
+            input_names=["images"], output_names=["boxes", "labels", "scores"],
+        )
+    elif str(architecture).startswith("yolo"):
+        from infrared_detection.evaluation.lpq_export import _export_checkpoint_to_onnx
+
+        exported = _export_checkpoint_to_onnx(checkpoint_path, config, checkpoint_path.parent / "onnx_export")
+        Path(exported).replace(output_path)
+    else:
+        raise ValueError(f"Unsupported ONNX export architecture: {architecture!r}")
+    if not output_path.is_file():
+        raise FileNotFoundError(f"ONNX export was not written: {output_path}")
+    digest = hashlib.sha256()
+    with checkpoint_path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    source_hash_path.write_text(digest.hexdigest(), encoding="ascii")
+    return output_path
 
 
 def _write_pruning_artifacts(output_dir: Path, rows: list[dict[str, Any]], config: Mapping[str, Any]) -> None:
@@ -231,6 +360,7 @@ def run_cluster_pruning(
     config_path: str | Path,
     dry_run: bool = False,
     build_checkpoint: Callable[[Mapping[str, Any], Path, float], Path] | None = None,
+    export_checkpoint: Callable[[Path, Mapping[str, Any]], Path] | None = None,
 ) -> list[dict[str, Any]]:
     """Create configured `.pt` variants and record each result independently."""
     config = load_pruning_config(config_path)
@@ -240,6 +370,7 @@ def run_cluster_pruning(
         row["candidate_id"] = row["variant_id"]
         row["checkpoint_path"] = None
         row["pruning_summary_path"] = None
+        row["onnx_path"] = None
     _write_pruning_artifacts(output_dir, rows, config)
     if dry_run:
         return rows
@@ -248,6 +379,7 @@ def run_cluster_pruning(
     if not source_checkpoint.is_file():
         raise FileNotFoundError(f"Dense model checkpoint does not exist: {source_checkpoint}")
     builder = build_checkpoint or build_pruned_checkpoint
+    exporter = export_checkpoint or export_pruned_checkpoint
     for row in rows:
         candidate_dir = output_dir / str(row["candidate_id"])
         try:
@@ -262,6 +394,8 @@ def run_cluster_pruning(
                 row["parameter_count_before"] = summary.get("before", {}).get("parameter_count")
                 row["parameter_count_after"] = summary.get("after", {}).get("parameter_count")
                 row["checkpoint_size_bytes"] = summary.get("after", {}).get("serialized_bytes")
+            if config.get("export", {}).get("onnx", False):
+                row["onnx_path"] = str(Path(exporter(checkpoint, config)).resolve())
             row["status"] = "completed"
             row["error"] = None
         except Exception as exc:

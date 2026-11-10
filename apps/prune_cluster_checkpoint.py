@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build cluster-pruned .pt checkpoints; does not export ONNX.")
+    parser = argparse.ArgumentParser(description="Build cluster-pruned .pt checkpoints and optionally export ONNX.")
     parser.add_argument("--config", type=Path, required=True, help="Cluster-pruning YAML configuration.")
     parser.add_argument("--dry-run", action="store_true", help="List configured pruning ratios without loading a model.")
     args = parser.parse_args()

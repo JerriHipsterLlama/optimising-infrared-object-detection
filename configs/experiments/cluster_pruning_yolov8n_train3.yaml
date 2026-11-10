@@ -21,12 +21,13 @@ pruning:
     - model.21.cv2.conv
     - model.21.m.0.cv1.conv
   cluster_size: 8
-  prune_ratios: [0.4]
-  # Required by the config schema; ratio sweeps are not accuracy-gated.
-  allowed_map50_95_drop: 1.0
+  prune_ratios: [0.3, 0.32, 0.34, 0.36, 0.37, 0.38, 0.4]
   importance: minimum_weight
 
+export:
+  onnx: true
+
 experiment:
-  output_dir: runs/experiments/cluster_pruning_ratio_0_4_yolov8n_train3
+  output_dir: runs/experiments/cluster_pruning_yolov8n_train3
   image_size: 352
   seed: 7

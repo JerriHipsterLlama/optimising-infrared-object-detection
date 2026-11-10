@@ -297,7 +297,12 @@ def _export_checkpoint_to_onnx(checkpoint: Path, config: Mapping[str, Any], outp
     output_dir.mkdir(parents=True, exist_ok=True)
     staged_checkpoint = output_dir / "export-source.pt"
     shutil.copy2(checkpoint, staged_checkpoint)
-    exported = Path(export_yolo(staged_checkpoint, format="onnx", imgsz=int(config.get("experiment", {}).get("image_size", 640))))
+    exported = Path(export_yolo(
+        staged_checkpoint,
+        format="onnx",
+        imgsz=int(config.get("experiment", {}).get("image_size", 640)),
+        opset=int(config.get("export", {}).get("onnx_opset", 14)),
+    ))
     if not exported.is_file():
         raise FileNotFoundError(f"ONNX export was not written: {exported}")
     isolated = output_dir / "model.onnx"

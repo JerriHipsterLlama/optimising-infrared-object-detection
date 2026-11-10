@@ -12,6 +12,12 @@ tools/*
 node_modules
 outputs/
 tests/*
+!tests/
+!tests/unit/
+tests/unit/*
+!tests/unit/test_cluster_pruning_workflow.py
+!tests/unit/test_lpq_export_artifacts.py
+!tests/unit/test_pruning_ratio_comparison.py
 Ultralytics/*
 .pytest-*
 tmp/*
@@ -25,4 +31,11 @@ artifacts/**
 __pycache__/
 *.py[cod]
 runs/
+!runs/
+runs/*
+!runs/experiments/
+runs/experiments/*
+!runs/experiments/optimal_pruning_ratio/
+runs/experiments/optimal_pruning_ratio/*
+!runs/experiments/optimal_pruning_ratio/config.yaml
 yolo*.pt

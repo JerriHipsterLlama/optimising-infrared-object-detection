@@ -216,7 +216,12 @@ def _fingerprint(
 def _matching_export(checkpoint: Path, onnx_path: Path) -> bool:
     source_checkpoint = onnx_path.with_name("export-source.pt")
     checkpoint_hash = _sha256(checkpoint)
-    return onnx_path.is_file() and checkpoint_hash is not None and checkpoint_hash == _sha256(source_checkpoint)
+    if not onnx_path.is_file() or checkpoint_hash is None:
+        return False
+    source_hash_path = Path(f"{onnx_path}.source.sha256")
+    if source_hash_path.is_file():
+        return checkpoint_hash == source_hash_path.read_text(encoding="ascii").strip()
+    return checkpoint_hash == _sha256(source_checkpoint)
 
 
 def _plan_rows(config: Mapping[str, Any], output_dir: Path) -> list[Metrics]:
