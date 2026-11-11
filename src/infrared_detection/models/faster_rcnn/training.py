@@ -46,10 +46,12 @@ import argparse
 import csv
 import json
 import logging
+import random
 import time
-from pathlib import Path
-from datetime import datetime
 from collections import defaultdict
+from copy import deepcopy
+from datetime import datetime
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -74,6 +76,11 @@ from tqdm import tqdm
 
 from infrared_detection.common import load_config
 from infrared_detection.data import CAMELDataset
+from infrared_detection.distillation.fgd import (
+    FGDPyramidLoss,
+    fgd_loss_options,
+    resolve_teacher_checkpoint,
+)
 from infrared_detection.models.faster_rcnn.backbones import ResNet34FPNBackbone
 
 
@@ -103,6 +110,16 @@ def setup_logging(log_file: str):
         ]
     )
     return logging.getLogger(__name__)
+
+
+def seed_everything(seed: int) -> None:
+    """Seed Python, NumPy, and PyTorch for comparable training runs."""
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
 # ==============================================================================
@@ -297,11 +314,130 @@ def collate_fn(batch):
     return images, targets
 
 
+def _capture_fgd_transform(module, _inputs, output):
+    if not getattr(module, "_fgd_capture_enabled", False):
+        return
+    image_list, targets = output
+    module._fgd_image_shapes = image_list.image_sizes
+    module._fgd_targets = targets
+
+
+def _capture_fgd_backbone(_module, _inputs, output):
+    if getattr(_module, "_fgd_capture_enabled", False):
+        _module._fgd_features = output
+
+
+def register_fgd_feature_hooks(model) -> None:
+    """Capture transformed boxes and FPN maps for one FGD detector."""
+
+    model.transform._fgd_capture_enabled = False
+    model.backbone._fgd_capture_enabled = False
+    model.transform.register_forward_hook(_capture_fgd_transform)
+    model.backbone.register_forward_hook(_capture_fgd_backbone)
+
+
+def _load_faster_rcnn_student(config, num_classes, device, resume_checkpoint=None):
+    source = resume_checkpoint or config.get('model', {}).get('student_checkpoint')
+    if source:
+        payload = torch.load(source, map_location='cpu', weights_only=False)
+        student = payload.get('screening_model') if isinstance(payload, dict) else None
+        if isinstance(student, nn.Module):
+            return student.to(device)
+        if config.get('model', {}).get('student_checkpoint'):
+            raise ValueError(f'Checkpoint does not contain a structured-pruned model: {source}')
+    return build_faster_rcnn_model(num_classes, config).to(device)
+
+
+def _build_faster_rcnn_teacher(config: dict, checkpoint_path: Path, device):
+    teacher_config = deepcopy(config)
+    teacher_config["model"]["backbone"] = "resnet50"
+    teacher_config["model"]["pretrained"] = False
+    teacher_config["model"]["compile"] = False
+    teacher = build_faster_rcnn_model(config["data"]["num_classes"], teacher_config)
+    # Training checkpoints contain NumPy metadata; only load trusted local files.
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+    state_dict = checkpoint.get("model_state_dict")
+    if state_dict is None:
+        raise ValueError(
+            f"Faster R-CNN teacher checkpoint has no model weights: {checkpoint_path}"
+        )
+    ema_shadow = (checkpoint.get("ema_state_dict") or {}).get("shadow", {})
+    if ema_shadow:
+        state_dict = {**state_dict, **ema_shadow}
+    teacher.load_state_dict(state_dict)
+    teacher.to(device).eval().requires_grad_(False)
+    return teacher
+
+
+def _faster_rcnn_features(model):
+    features = model.backbone._fgd_features
+    return {key: value for key, value in features.items() if key != "pool"}
+
+
+def _compute_faster_rcnn_fgd(model, teacher_model, fgd_loss, images):
+    student_transform = model.transform
+    teacher_transform = teacher_model.transform
+    try:
+        with torch.no_grad():
+            teacher_model(images)
+        transformed_targets = student_transform._fgd_targets
+        if transformed_targets is None:
+            raise RuntimeError("Faster R-CNN FGD requires transformed training targets.")
+        boxes = [target["boxes"] for target in transformed_targets]
+        image_shapes = student_transform._fgd_image_shapes
+        return fgd_loss(
+            _faster_rcnn_features(model),
+            _faster_rcnn_features(teacher_model),
+            boxes,
+            image_shapes,
+        )
+    finally:
+        for module in (model.backbone, teacher_model.backbone):
+            module._fgd_capture_enabled = False
+            module._fgd_features = None
+        for module in (student_transform, teacher_transform):
+            module._fgd_capture_enabled = False
+            module._fgd_targets = None
+            module._fgd_image_shapes = None
+
+
 # ==============================================================================
 # TRAINING CORE
 # ==============================================================================
 
-def train_epoch(model, data_loader, optimizer, device, config: dict, epoch: int, logger, ema=None, scaler=None) -> dict:
+def _build_lr_scheduler(optimizer, settings, total_epochs, warmup_epochs):
+    if settings.get('lr_schedule') == 'paper_step':
+        return optim.lr_scheduler.MultiStepLR(optimizer, milestones=[16, 22], gamma=0.1)
+    return optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=total_epochs - warmup_epochs,
+        eta_min=settings['learning_rate'] * 0.01,
+    )
+
+
+def _apply_iteration_warmup(optimizer, config, step):
+    settings = config['training']
+    steps = int(settings.get('warmup_iterations', 0))
+    if 0 <= step < steps:
+        ratio = float(settings.get('warmup_ratio', 0.001))
+        progress = step / max(steps - 1, 1)
+        learning_rate = settings['learning_rate'] * (ratio + (1 - ratio) * progress)
+        for group in optimizer.param_groups:
+            group['lr'] = learning_rate
+
+
+def train_epoch(
+    model,
+    data_loader,
+    optimizer,
+    device,
+    config: dict,
+    epoch: int,
+    logger,
+    ema=None,
+    scaler=None,
+    teacher_model=None,
+    fgd_loss=None,
+) -> dict:
     """
     Train for one epoch.
 
@@ -320,12 +456,15 @@ def train_epoch(model, data_loader, optimizer, device, config: dict, epoch: int,
         Dict with average losses for the epoch
     """
     model.train()
+    if (teacher_model is None) != (fgd_loss is None):
+        raise ValueError("Faster R-CNN FGD requires both a teacher model and an FGD loss.")
 
     total_loss = 0.0
     total_loss_classifier = 0.0
     total_loss_box_reg = 0.0
     total_loss_objectness = 0.0
     total_loss_rpn_box_reg = 0.0
+    total_loss_fgd = 0.0
     num_batches = 0
 
     # Get gradient settings from config
@@ -335,12 +474,34 @@ def train_epoch(model, data_loader, optimizer, device, config: dict, epoch: int,
     pbar = tqdm(data_loader, desc=f"Epoch {epoch+1} - Training")
 
     for batch_idx, (images, targets) in enumerate(pbar):
+        _apply_iteration_warmup(optimizer, config, epoch * len(data_loader) + batch_idx)
         # Move to device (use non_blocking for async transfer)
         images = [img.to(device, non_blocking=True) for img in images]
         targets = [{k: v.to(device, non_blocking=True) for k, v in t.items()} for t in targets]
 
-        # Forward pass
-        loss_dict = model(images, targets)
+        fgd_modules = ()
+        if fgd_loss is not None:
+            fgd_modules = (
+                model.transform,
+                model.backbone,
+                teacher_model.transform,
+                teacher_model.backbone,
+            )
+            for module in fgd_modules:
+                module._fgd_capture_enabled = True
+
+        try:
+            loss_dict = model(images, targets)
+            if fgd_loss is not None:
+                loss_dict["loss_fgd"] = _compute_faster_rcnn_fgd(
+                    model, teacher_model, fgd_loss, images
+                )
+        finally:
+            for module in fgd_modules:
+                module._fgd_capture_enabled = False
+                for attribute in ("_fgd_features", "_fgd_targets", "_fgd_image_shapes"):
+                    if hasattr(module, attribute):
+                        setattr(module, attribute, None)
 
         # Handle empty target batches: When all targets are empty, classifier and
         # box_reg losses will be NaN (no positive samples). This is expected behavior.
@@ -378,7 +539,10 @@ def train_epoch(model, data_loader, optimizer, device, config: dict, epoch: int,
         losses.backward()
 
         # Gradient clipping to prevent explosion
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+        parameters = list(model.parameters())
+        if fgd_loss is not None:
+            parameters.extend(fgd_loss.parameters())
+        torch.nn.utils.clip_grad_norm_(parameters, max_grad_norm)
 
         optimizer.step()
 
@@ -392,6 +556,7 @@ def train_epoch(model, data_loader, optimizer, device, config: dict, epoch: int,
         total_loss_box_reg += loss_dict.get('loss_box_reg', torch.tensor(0.0)).item()
         total_loss_objectness += loss_dict.get('loss_objectness', torch.tensor(0.0)).item()
         total_loss_rpn_box_reg += loss_dict.get('loss_rpn_box_reg', torch.tensor(0.0)).item()
+        total_loss_fgd += loss_dict.get('loss_fgd', torch.tensor(0.0)).item()
         num_batches += 1
 
         # Update progress bar less frequently (every 10 batches)
@@ -427,21 +592,24 @@ def train_epoch(model, data_loader, optimizer, device, config: dict, epoch: int,
 
     # Return average losses
     if num_batches > 0:
-        return {
+        result = {
             'total_loss': total_loss / num_batches,
             'loss_classifier': total_loss_classifier / num_batches,
             'loss_box_reg': total_loss_box_reg / num_batches,
             'loss_objectness': total_loss_objectness / num_batches,
             'loss_rpn_box_reg': total_loss_rpn_box_reg / num_batches,
         }
+        if fgd_loss is not None:
+            result['loss_fgd'] = total_loss_fgd / num_batches
+        return result
     else:
-        return {
+        result = {
             'total_loss': 0.0,
             'loss_classifier': 0.0,
-            'loss_box_reg': 0.0,
-            'loss_objectness': 0.0,
-            'loss_rpn_box_reg': 0.0,
         }
+        if fgd_loss is not None:
+            result['loss_fgd'] = 0.0
+        return result
 
 
 def validate(model, data_loader, device, config: dict, epoch: int, logger, ema=None) -> dict:
@@ -947,7 +1115,8 @@ def resolve_checkpoint_root(config: dict) -> Path:
 
 
 def save_checkpoint(checkpoint_path: Path, epoch: int, model, optimizer, lr_scheduler,
-                   best_val_loss: float, metrics_history: dict, config: dict, ema=None):
+                   best_val_loss: float, metrics_history: dict, config: dict, ema=None,
+                   fgd_loss=None):
     """
     Save training checkpoint.
 
@@ -973,6 +1142,17 @@ def save_checkpoint(checkpoint_path: Path, epoch: int, model, optimizer, lr_sche
     }
     if ema is not None:
         checkpoint_data['ema_state_dict'] = ema.state_dict()
+    if fgd_loss is not None:
+        checkpoint_data['fgd_state_dict'] = fgd_loss.state_dict()
+
+    if config.get('model', {}).get('student_checkpoint'):
+        student = deepcopy(model).cpu().eval()
+        for module in student.modules():
+            for key, hook in list(module._forward_hooks.items()):
+                if hook in (_capture_fgd_transform, _capture_fgd_backbone):
+                    del module._forward_hooks[key]
+        checkpoint_data['screening_model'] = student
+        checkpoint_data['model_state_dict'] = student.state_dict()
 
     torch.save(checkpoint_data, checkpoint_path)
 
@@ -1003,6 +1183,16 @@ def save_results_summary(results_file: Path, config_path: str, metrics_history: 
             f.write(f"Final Precision: {metrics_history['val_precision'][-1]:.4f}\n")
         if metrics_history['val_recall']:
             f.write(f"Final Recall: {metrics_history['val_recall'][-1]:.4f}\n")
+
+
+class _FasterRCNNOnnxWrapper(nn.Module):
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, images):
+        prediction = self.model([images[0]])[0]
+        return prediction['boxes'], prediction['labels'], prediction['scores']
 
 
 def export_onnx(model, config: dict, weights_dir: Path, device, logger):
@@ -1041,27 +1231,28 @@ def export_onnx(model, config: dict, weights_dir: Path, device, logger):
 
             # Export model
             torch.onnx.export(
-                model,
+                _FasterRCNNOnnxWrapper(model),
                 dummy_input,
                 str(onnx_path),
                 export_params=True,
                 opset_version=opset_version,
                 do_constant_folding=True,
                 input_names=['images'],
-                output_names=['output'],
+                output_names=['boxes', 'labels', 'scores'],
                 dynamic_axes={
-                    'images': {0: 'batch_size'},
-                    'output': {0: 'batch_size'}
+                    'boxes': {0: 'detections'},
+                    'labels': {0: 'detections'},
+                    'scores': {0: 'detections'},
                 },
                 dynamo=False,
             )
 
             logger.info(f"✓ ONNX export successful: {onnx_path}")
         else:
-            logger.warning(f"Best checkpoint not found: {best_checkpoint_path}")
+            raise FileNotFoundError(f"Best checkpoint not found: {best_checkpoint_path}")
     except Exception as e:
         logger.error(f"Failed to export ONNX: {e}")
-        logger.warning("Continuing without ONNX export...")
+        raise
 
 
 # ==============================================================================
@@ -1091,6 +1282,17 @@ def train_faster_rcnn(
     """
     # Load configuration
     config = load_config(config_path)
+    seed = int(config.get('training', {}).get('seed', 7))
+    seed_everything(seed)
+    distillation_config = config.get("distillation", {})
+    distillation_enabled = bool(distillation_config.get("enabled", False))
+    teacher_checkpoint_path = (
+        resolve_teacher_checkpoint(
+            distillation_config, Path(__file__).resolve().parents[4]
+        )
+        if distillation_enabled
+        else None
+    )
 
     # Override config with CLI args if provided
     epochs = epochs or config['training']['epochs']
@@ -1131,6 +1333,7 @@ def train_faster_rcnn(
     logger.info(f"Config file: {config_path}")
     logger.info(f"Epochs: {epochs}")
     logger.info(f"Batch size: {batch_size}")
+    logger.info(f"Seed: {seed}")
     logger.info(f"Augmentations: {'DISABLED' if no_augment else 'ENABLED'}")
     logger.info(f"Label format: Pascal VOC (corner format)")
 
@@ -1194,8 +1397,24 @@ def train_faster_rcnn(
     # Build model
     logger.info("Building model...")
     num_classes = config['data']['num_classes']
-    model = build_faster_rcnn_model(num_classes, config)
-    model.to(device)
+    architecture_checkpoint = checkpoint_path or (find_last_checkpoint(run_dir) if resume else None)
+    model = _load_faster_rcnn_student(config, num_classes, device, architecture_checkpoint)
+    teacher_model = None
+    fgd_loss = None
+    if distillation_enabled:
+        teacher_model = _build_faster_rcnn_teacher(
+            config, teacher_checkpoint_path, device
+        )
+        register_fgd_feature_hooks(model)
+        register_fgd_feature_hooks(teacher_model)
+        feature_channels = [model.backbone.out_channels] * 4
+        teacher_channels = [teacher_model.backbone.out_channels] * 4
+        fgd_loss = FGDPyramidLoss(
+            feature_channels,
+            teacher_channels,
+            **fgd_loss_options("faster_rcnn", distillation_config),
+        ).to(device)
+        logger.info(f"FGD teacher checkpoint: {teacher_checkpoint_path}")
     backbone_name = config['model'].get('backbone', 'mobilenet')
     logger.info(
         f"Model: Faster R-CNN with {backbone_name} backbone ({num_classes} classes)"
@@ -1213,6 +1432,8 @@ def train_faster_rcnn(
 
     # Optimizer
     params = [p for p in model.parameters() if p.requires_grad]
+    if fgd_loss is not None:
+        params.extend(fgd_loss.parameters())
     optimizer = optim.SGD(
         params,
         lr=config['training']['learning_rate'],
@@ -1224,15 +1445,9 @@ def train_faster_rcnn(
     warmup_epochs = config['training'].get('warmup_epochs', 3)
     total_epochs = epochs
 
-    # Cosine annealing scheduler (without warmup)
-    lr_scheduler = optim.lr_scheduler.CosineAnnealingLR(
-        optimizer,
-        T_max=total_epochs - warmup_epochs,
-        eta_min=config['training']['learning_rate'] * 0.01  # Final LR is 1% of initial
-    )
-
-    logger.info(f"Learning Rate Scheduler: CosineAnnealingLR with {warmup_epochs} epoch warmup")
-    logger.info(f"Initial LR: {config['training']['learning_rate']}, Final LR: {config['training']['learning_rate'] * 0.01}")
+    lr_scheduler = _build_lr_scheduler(optimizer, config['training'], total_epochs, warmup_epochs)
+    logger.info(f"Learning Rate Scheduler: {type(lr_scheduler).__name__} with {warmup_epochs} epoch warmup")
+    logger.info(f"Initial LR: {config['training']['learning_rate']}")
 
     # Setup EMA (Exponential Moving Average) if enabled
     ema = None
@@ -1323,6 +1538,14 @@ def train_faster_rcnn(
 
             checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
             model.load_state_dict(checkpoint['model_state_dict'])
+            checkpoint_fgd_state = checkpoint.get('fgd_state_dict')
+            if (fgd_loss is None) != (checkpoint_fgd_state is None):
+                raise ValueError(
+                    "Checkpoint and configuration disagree about FGD. Resume with the "
+                    "same distillation setting used to create the checkpoint."
+                )
+            if fgd_loss is not None:
+                fgd_loss.load_state_dict(checkpoint_fgd_state)
             optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
 
             # Load scheduler state if available
@@ -1369,7 +1592,18 @@ def train_faster_rcnn(
             logger.info(f"Warmup: Epoch {epoch+1}/{warmup_epochs}, LR = {optimizer.param_groups[0]['lr']:.6f}")
 
         # Train
-        train_losses = train_epoch(model, train_loader, optimizer, device, config, epoch, logger, ema=ema)
+        train_losses = train_epoch(
+            model,
+            train_loader,
+            optimizer,
+            device,
+            config,
+            epoch,
+            logger,
+            ema=ema,
+            teacher_model=teacher_model,
+            fgd_loss=fgd_loss,
+        )
         metrics_history['train_loss'].append(train_losses['total_loss'])
         metrics_history['train_loss_classifier'].append(train_losses['loss_classifier'])
         metrics_history['train_loss_box_reg'].append(train_losses['loss_box_reg'])
@@ -1443,7 +1677,7 @@ def train_faster_rcnn(
                 if config['checkpoint'].get('save_best', True):
                     best_checkpoint_path = weights_dir / "best.pt"
                     save_checkpoint(best_checkpoint_path, epoch, model, optimizer, lr_scheduler,
-                                  best_val_loss, metrics_history, config, ema)
+                                  best_val_loss, metrics_history, config, ema, fgd_loss)
                     logger.info(f"Best model saved: {best_checkpoint_path} (val_loss: {val_loss:.4f})")
             else:
                 patience_counter += 1
@@ -1456,7 +1690,7 @@ def train_faster_rcnn(
         if (epoch + 1) % config['checkpoint']['save_interval'] == 0:
             interval_checkpoint_path = weights_dir / f"epoch{epoch+1}.pt"
             save_checkpoint(interval_checkpoint_path, epoch, model, optimizer, lr_scheduler,
-                          best_val_loss, metrics_history, config, ema)
+                          best_val_loss, metrics_history, config, ema, fgd_loss)
             logger.info(f"Checkpoint saved: {interval_checkpoint_path}")
 
         # Learning rate scheduling (only after warmup)
@@ -1469,7 +1703,7 @@ def train_faster_rcnn(
     if config['checkpoint'].get('save_last', True):
         last_checkpoint_path = weights_dir / "last.pt"
         save_checkpoint(last_checkpoint_path, last_epoch, model, optimizer, lr_scheduler,
-                       best_val_loss, metrics_history, config, ema)
+                       best_val_loss, metrics_history, config, ema, fgd_loss)
         logger.info(f"Last model saved: {last_checkpoint_path}")
 
     # Save metrics to run directory

@@ -35,6 +35,7 @@ class CalibrationImageReader:
         sample_limit: int | None = None,
         batch_size: int = 1,
         calibration_split: str | None = None,
+        preprocessing: str = "letterbox",
     ) -> None:
         self.image_dir = Path(image_dir).resolve()
         if calibration_split is not None and calibration_split.strip().lower() == "test":
@@ -49,10 +50,13 @@ class CalibrationImageReader:
             raise ValueError("Calibration batch_size must be 1 for the exported fixed-batch YOLO graph")
         if sample_limit is not None and sample_limit <= 0:
             raise ValueError("Calibration sample limit must be positive")
+        if preprocessing not in {"letterbox", "jetson_grayscale_resize"}:
+            raise ValueError("Unknown calibration preprocessing mode")
 
         self.input_name = input_name
         self.image_size = (int(image_size[0]), int(image_size[1]))
         self.batch_size = batch_size
+        self.preprocessing_mode = preprocessing
         self.image_paths = sorted(
             path for path in self.image_dir.iterdir()
             if path.is_file() and path.suffix.lower() in _IMAGE_SUFFIXES
@@ -61,8 +65,8 @@ class CalibrationImageReader:
             self.image_paths = self.image_paths[:sample_limit]
         self.sample_count = len(self.image_paths)
         self.preprocessing = {
-            "resize": "letterbox",
-            "color": "BGR to RGB",
+            "resize": "letterbox" if preprocessing == "letterbox" else "direct resize",
+            "color": "BGR to RGB" if preprocessing == "letterbox" else "grayscale replicated to RGB",
             "layout": "NCHW",
             "dtype": "float32",
             "normalization": "divide by 255",
@@ -79,10 +83,14 @@ class CalibrationImageReader:
 
         images = []
         for path in self.image_paths[self._index : self._index + self.batch_size]:
-            image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+            image = cv2.imread(str(path), cv2.IMREAD_COLOR if self.preprocessing_mode == 'letterbox' else cv2.IMREAD_GRAYSCALE)
             if image is None:
                 raise ValueError(f"Could not read calibration image: {path}")
-            images.append(self._letterbox(image))
+            if self.preprocessing_mode == 'letterbox':
+                images.append(self._letterbox(image))
+            else:
+                resized = cv2.resize(image, (self.image_size[1], self.image_size[0]), interpolation=cv2.INTER_LINEAR)
+                images.append(np.repeat(resized[None, :, :], 3, axis=0).astype(np.float32) / 255.0)
         self._index += len(images)
         return {self.input_name: np.stack(images, axis=0)}
 
@@ -117,6 +125,7 @@ def calibration_reader_from_onnx(
     sample_limit: int | None = None,
     batch_size: int = 1,
     calibration_split: str | None = None,
+    preprocessing: str = "letterbox",
 ) -> CalibrationImageReader:
     """Build a reader using the exported graph's input name and spatial size."""
 
@@ -140,6 +149,7 @@ def calibration_reader_from_onnx(
         sample_limit=sample_limit,
         batch_size=batch_size,
         calibration_split=calibration_split,
+        preprocessing=preprocessing,
     )
 
 
@@ -181,10 +191,22 @@ def prepare_precision_onnx(
             ) from exc
 
         model = onnx.load(str(source))
+        # Duplicate intermediate type metadata can confuse the FP16 converter.
+        seen = set()
+        unique = []
+        for value in model.graph.value_info:
+            if value.name not in seen:
+                seen.add(value.name)
+                unique.append(value)
+        del model.graph.value_info[:]
+        model.graph.value_info.extend(unique)
         converted = float16.convert_float_to_float16(model, keep_io_types=True)
         onnx.checker.check_model(converted)
         onnx.save(converted, str(output))
         onnx.checker.check_model(str(output))
+        import onnxruntime as ort
+
+        ort.InferenceSession(str(output), providers=['CPUExecutionProvider'])
         return {
             "converter": "onnxconverter-common",
             "converter_version": version("onnxconverter-common"),

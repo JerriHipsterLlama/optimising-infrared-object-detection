@@ -144,10 +144,29 @@ def _selected_checkpoint(config: Mapping[str, Any]) -> Path:
     return _resolve_repo_path(model["checkpoint"])
 
 
-def _row_provenance(config_path: Path, checkpoint: Path, config: Mapping[str, Any]) -> dict[str, Any]:
+def _selected_source(config: Mapping[str, Any]) -> tuple[Path, str]:
+    model = config.get("model")
+    if not isinstance(model, Mapping):
+        raise ValueError("LPQ export requires a model section")
+    selected = [(key, model.get(key)) for key in ("onnx", "checkpoint") if model.get(key)]
+    if len(selected) != 1 or not isinstance(selected[0][1], str):
+        raise ValueError("Specify exactly one of model.onnx or model.checkpoint")
+    kind, value = selected[0]
+    return _resolve_repo_path(value), kind
+
+
+def _row_provenance(config_path: Path, source: Path, config: Mapping[str, Any]) -> dict[str, Any]:
+    source_hash = None
+    if source.is_file():
+        with source.open('rb') as handle:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+                digest.update(chunk)
+            source_hash = digest.hexdigest()
     return {
         "config_path": str(config_path.resolve()),
-        "source_checkpoint": str(checkpoint.resolve()),
+        "source_model": str(source.resolve()),
+        "source_sha256": source_hash,
         "config_fingerprint": hashlib.sha256(
             json.dumps(
                 {key: value for key, value in config.items() if key != "_config_path"},
@@ -156,6 +175,29 @@ def _row_provenance(config_path: Path, checkpoint: Path, config: Mapping[str, An
             ).encode("utf-8")
         ).hexdigest(),
     }
+
+
+def _faster_rcnn_fp16_checkpoint(config: Mapping[str, Any], source: Path, source_kind: str) -> tuple[Path, str] | None:
+    model = config['model']
+    if model.get('architecture') != 'faster_rcnn_resnet34':
+        return None
+    if source_kind != 'onnx':
+        raise ValueError('Faster R-CNN requires model.onnx and its matching model.fp16_checkpoint')
+    value = model.get('fp16_checkpoint')
+    if not isinstance(value, str) or not value:
+        raise ValueError('Faster R-CNN FP16 requires model.fp16_checkpoint matching model.onnx')
+    checkpoint = _resolve_repo_path(value)
+    if not checkpoint.is_file():
+        raise FileNotFoundError(f'FP16 checkpoint does not exist: {checkpoint}')
+    digest = hashlib.sha256()
+    with checkpoint.open('rb') as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+            digest.update(chunk)
+    checkpoint_hash = digest.hexdigest()
+    sidecar = source.with_suffix(source.suffix + '.source.sha256')
+    if sidecar.is_file() and sidecar.read_text(encoding='utf-8').strip().lower() != checkpoint_hash:
+        raise ValueError('FP16 checkpoint does not match the ONNX source fingerprint')
+    return checkpoint, checkpoint_hash
 
 
 def _load_completed_rows(output_dir: Path, rows: list[Metrics]) -> list[Metrics]:
@@ -185,8 +227,8 @@ def _is_resumable_completed_row(saved: Mapping[str, Any], planned: Mapping[str, 
     paths = (saved.get("base_onnx_path"), saved.get("onnx_path"))
     if any(not isinstance(path, str) or not Path(path).is_file() for path in paths):
         return False
-    checkpoint = saved.get("checkpoint_path")
-    return isinstance(checkpoint, str) and Path(checkpoint).is_file()
+    source = saved.get("source_path", saved.get("checkpoint_path"))
+    return isinstance(source, str) and Path(source).is_file()
 
 
 def _failure(row: Metrics, exc: Exception) -> None:
@@ -220,8 +262,13 @@ def run_lpq_export(
     config = load_lpq_config(config_file)
     output_dir = _lpq_output_dir(config)
     rows = planned_lpq_variants(config)
-    checkpoint = _selected_checkpoint(config)
-    common_provenance = _row_provenance(config_file, checkpoint, config)
+    source, source_kind = _selected_source(config)
+    common_provenance = _row_provenance(config_file, source, config)
+    fp16_checkpoint = _faster_rcnn_fp16_checkpoint(config, source, source_kind)
+    if fp16_checkpoint is not None:
+        common_provenance.update({'fp16_checkpoint': str(fp16_checkpoint[0].resolve()),
+                                  'fp16_checkpoint_sha256': fp16_checkpoint[1],
+                                  'fp16_checkpoint_match': 'verified' if source.with_suffix(source.suffix + '.source.sha256').is_file() else 'unverified'})
     for row in rows:
         row["provenance"] = {
             **dict(row["provenance"]),
@@ -230,25 +277,36 @@ def run_lpq_export(
             "precision": row["precision"],
         }
     if dry_run:
-        _write_lpq_artifacts(output_dir, config_file, config, rows)
         return rows
 
-    if not checkpoint.is_file():
-        raise FileNotFoundError(f"Selected model.checkpoint does not exist: {checkpoint}")
+    if not source.is_file():
+        raise FileNotFoundError(f"Selected model.{source_kind} does not exist: {source}")
     active = adapters or LPQExportAdapters.defaults(config)
     rows = _load_completed_rows(output_dir, rows)
     candidate_id = str(rows[0]["candidate_id"])
     candidate_dir = output_dir / candidate_id
+    for row in rows:
+        target = candidate_dir / str(row['precision']) / 'model.onnx'
+        if row.get('status') != 'completed' and target.exists():
+            raise FileExistsError(f"Refusing to overwrite existing LPQ artifact: {target}; use a new variant_id or output_dir")
     completed_rows = [row for row in rows if row.get("status") == "completed"]
     reusable = next(
         (row for row in completed_rows if Path(str(row.get("base_onnx_path", ""))).is_file()),
         None,
     )
     try:
-        if reusable is not None:
+        if source_kind == 'onnx':
+            source_onnx = candidate_dir / 'source' / 'model.onnx'
+            source_onnx.parent.mkdir(parents=True, exist_ok=True)
+            if source_onnx.exists():
+                if hashlib.sha256(source_onnx.read_bytes()).digest() != hashlib.sha256(source.read_bytes()).digest():
+                    raise FileExistsError(f"Refusing to overwrite existing ONNX source: {source_onnx}")
+            else:
+                shutil.copy2(source, source_onnx)
+        elif reusable is not None:
             source_onnx = Path(str(reusable["base_onnx_path"]))
         else:
-            source_onnx = Path(active.export_checkpoint(checkpoint, config, candidate_dir / "source"))
+            source_onnx = Path(active.export_checkpoint(source, config, candidate_dir / "source"))
             if not source_onnx.is_file():
                 raise FileNotFoundError(f"Base ONNX export was not written: {source_onnx}")
     except Exception as exc:
@@ -264,12 +322,16 @@ def run_lpq_export(
         precision = str(row["precision"])
         onnx = candidate_dir / precision / "model.onnx"
         try:
-            conversion = dict(active.convert_precision(source_onnx, precision, onnx, config))
+            if precision == 'fp16' and fp16_checkpoint is not None:
+                conversion = dict(_export_faster_rcnn_fp16(fp16_checkpoint[0], onnx, config))
+            else:
+                conversion = dict(active.convert_precision(source_onnx, precision, onnx, config))
             if not onnx.is_file():
                 raise FileNotFoundError(f"Precision ONNX was not written: {onnx}")
             row.update(
                 {
-                    "checkpoint_path": str(checkpoint.resolve()),
+                    "source_path": str(source.resolve()),
+                    "checkpoint_path": str(source.resolve()) if source_kind == 'checkpoint' else None,
                     "base_onnx_path": str(source_onnx.resolve()),
                     "base_onnx_size_bytes": source_onnx.stat().st_size,
                     "onnx_path": str(onnx.resolve()),
@@ -284,6 +346,54 @@ def run_lpq_export(
         finally:
             _write_lpq_artifacts(output_dir, config_file, config, rows)
     return rows
+
+
+def _export_faster_rcnn_fp16(checkpoint: Path, output: Path, config: Mapping[str, Any]) -> Mapping[str, Any]:
+    import onnx
+    import onnxruntime as ort
+    import torch
+    from torch import nn
+
+    if not torch.cuda.is_available():
+        raise RuntimeError('Faster R-CNN FP16 ONNX export requires a CUDA GPU')
+    # Checkpoints are trusted local research artifacts and may contain model objects.
+    payload = torch.load(checkpoint, map_location='cpu', weights_only=False)
+    model = payload.get('screening_model') if isinstance(payload, dict) else None
+    if not isinstance(model, nn.Module):
+        model_config = config['model'].get('training_config')
+        if not isinstance(model_config, str):
+            raise ValueError('State-dict checkpoint requires model.training_config to reconstruct Faster R-CNN')
+        from infrared_detection.common.config import load_config
+        from infrared_detection.models.faster_rcnn.training import build_faster_rcnn_model
+
+        training_config = load_config(_resolve_repo_path(model_config))
+        training_config['model']['pretrained'] = False
+        model = build_faster_rcnn_model(training_config['data']['num_classes'], training_config)
+    if isinstance(payload, dict) and payload.get('model_state_dict') is not None:
+        model.load_state_dict(payload['model_state_dict'], strict=True)
+    model = model.cuda().half().eval()
+
+    class Wrapper(nn.Module):
+        def __init__(self, detector):
+            super().__init__()
+            self.detector = detector
+
+        def forward(self, images):
+            result = self.detector(images)[0]
+            return result['boxes'], result['labels'], result['scores']
+
+    size = int(config.get('experiment', {}).get('image_size', 336))
+    sample = torch.zeros((1, 3, size, size), device='cuda', dtype=torch.float16)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with torch.inference_mode():
+        torch.onnx.export(Wrapper(model), sample, str(output), opset_version=int(config.get('export', {}).get('onnx_opset', 14)),
+                          dynamo=False, input_names=['images'], output_names=['boxes', 'labels', 'scores'],
+                          dynamic_axes={'boxes': {0: 'detections'}, 'labels': {0: 'detections'}, 'scores': {0: 'detections'}})
+    onnx.checker.check_model(str(output))
+    ort.InferenceSession(str(output), providers=['CPUExecutionProvider'])
+    return {'converter': 'pytorch', 'converter_version': torch.__version__, 'precision': 'fp16',
+            'checkpoint': str(checkpoint.resolve()), 'output_path': str(output.resolve()),
+            'input_dtype': 'float16', 'output_dtype': 'float16 (boxes and scores)'}
 
 
 def _export_checkpoint_to_onnx(checkpoint: Path, config: Mapping[str, Any], output_dir: Path) -> Path:
@@ -336,6 +446,7 @@ def _convert_precision_onnx(
             sample_limit=int(quantization.get("calibration_samples", 128)),
             batch_size=int(quantization.get("batch_size", 1)),
             calibration_split=str(calibration_split) if calibration_split is not None else None,
+            preprocessing=str(quantization.get("preprocessing", "letterbox")),
         )
     return prepare_precision_onnx(
         source,

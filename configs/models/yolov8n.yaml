@@ -6,9 +6,22 @@ model:
   img_size: 336
   device: 0
 
+# Native Ultralytics/CAMEL adaptation of FGD; this is not an exact
+# reproduction of the paper's MMDetection/COCO experiments.
+distillation:
+  enabled: false
+  teacher_checkpoint: null  # Set to a CAMEL-trained YOLOv8l checkpoint to enable FGD.
+  temperature: 0.5
+  weights:
+    alpha_fgd: 0.0016
+    beta_fgd: 0.0008
+    gamma_fgd: 0.008
+    lambda_fgd: 0.000008
+
 training:
   epochs: 200
   batch_size: 32
+  seed: 7
   learning_rate: 0.01
   momentum: 0.937
   weight_decay: 0.0005

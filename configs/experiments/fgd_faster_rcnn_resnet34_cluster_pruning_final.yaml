@@ -1,0 +1,91 @@
+# CAMEL/TorchVision adaptation of the paper's MMDetection FGD experiment.
+model:
+  name: faster_rcnn_resnet34_fpn
+  backbone: resnet34
+  pretrained: false
+  student_checkpoint: "C:/Users/gerth/Documents/Engineering/optimising-infrared-object-detection/runs/experiments/cluster_pruning_faster_rcnn_resnet34_final/cluster-8-ratio-0.6/pruned_cluster8_ratio0.6.pt"
+  img_size: 336
+  min_size: 336
+  max_size: 336
+  num_classes: 5
+  device: 0
+  trainable_layers: 5
+  compile: false
+
+distillation:
+  enabled: true
+  teacher_checkpoint: "C:/Users/gerth/Documents/Engineering/optimising-infrared-object-detection/artifacts/checkpoints/faster_rcnn_resnet50/resnet50-baseline4/weights/best.pt"
+  temperature: 0.5
+  weights:
+    alpha_fgd: 0.00005
+    beta_fgd: 0.000025
+    gamma_fgd: 0.00005
+    lambda_fgd: 0.0000005
+
+training:
+  epochs: 24
+  batch_size: 2
+  seed: 7
+  learning_rate: 0.02
+  lr_schedule: paper_step
+  momentum: 0.9
+  weight_decay: 0.0001
+  warmup_epochs: 0
+  warmup_iterations: 500
+  warmup_ratio: 0.001
+  optimizer: SGD
+  patience: 30
+  max_grad_norm: 10.0
+  accumulation_steps: 1
+  ema: true
+  ema_tau: 0.999
+
+data:
+  dataset_path: "C:/Users/gerth/Documents/Engineering/optimising-infrared-object-detection/data/camel"
+  train_split: train
+  val_split: val
+  test_split: test
+  num_workers: 2
+  pin_memory: true
+  cache_images: false
+  prefetch_factor: 2
+  num_classes: 5
+  class_names: [background, person, bicycle, vehicle, dog]
+
+augmentation:
+  degrees: 15.0
+  horizontal_flip_p: 0.5
+  vertical_flip_p: 0.0
+  translation_limit: 0.1
+  scale_limit: 0.3
+  brightness_limit: 0.3
+  contrast_limit: 0.0
+  cutout_enabled: false
+  cutout_max_holes: 4
+  cutout_max_height: 20
+  cutout_max_width: 20
+  cutout_p: 0.4
+  mosaic_enabled: false
+
+checkpoint:
+  save_interval: 4
+  resume_from: runs/experiments/fgd_faster_rcnn_resnet34_cluster_pruning_final
+  save_best: true
+  save_last: true
+
+logging:
+  log_file: runs/experiments/fgd_faster_rcnn_resnet34_cluster_pruning_final/train.log
+  log_interval: 50
+  save_metrics: true
+  metrics_file: runs/experiments/fgd_faster_rcnn_resnet34_cluster_pruning_final/metrics.json
+  tensorboard: false
+
+validation:
+  val_interval: 1
+  conf_threshold: 0.25
+  iou_threshold: 0.5
+
+export:
+  onnx: true
+  onnx_opset: 14
+  tensorrt: false

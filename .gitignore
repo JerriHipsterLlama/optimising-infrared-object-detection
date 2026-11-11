@@ -17,7 +17,11 @@ tests/*
 tests/unit/*
 !tests/unit/test_cluster_pruning_workflow.py
 !tests/unit/test_lpq_export_artifacts.py
+!tests/unit/test_lpq_onnx_input.py
 !tests/unit/test_pruning_ratio_comparison.py
+!tests/unit/test_fgd_distillation.py
+!tests/unit/test_faster_rcnn_pruned_distillation.py
+!tests/unit/test_fgd_step_schedule.py
 Ultralytics/*
 .pytest-*
 tmp/*

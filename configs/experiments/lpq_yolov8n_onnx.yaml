@@ -1,0 +1,20 @@
+# Change variant_id and onnx together to process another YOLO model.
+model:
+  variant_id: yolov8n-pruned-038
+  architecture: yolov8n
+  onnx: runs/experiments/cluster_pruning_yolov8n_train3_final/cluster-8-ratio-0.38/pruned_cluster8_ratio0.38.onnx
+
+data:
+  calibration_image_dir: data/camel/images/train
+  calibration_split: train
+
+precisions: [fp32, fp16, int8]
+quantization:
+  calibration_method: entropy
+  calibration_samples: 128
+  batch_size: 1
+  preprocessing: jetson_grayscale_resize
+
+experiment:
+  output_dir: runs/experiments/lpq_onnx
+  image_size: 352

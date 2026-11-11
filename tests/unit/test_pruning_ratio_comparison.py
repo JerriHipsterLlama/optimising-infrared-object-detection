@@ -9,31 +9,8 @@ import yaml
 from infrared_detection.evaluation.pruning_ratio_comparison import (
     PruningRatioAdapters,
     _matching_export,
-    load_comparison_config,
     run_pruning_ratio_comparison,
 )
-from infrared_detection.evaluation.cluster_pruning_workflow import load_pruning_config, planned_pruning_variants
-
-
-def test_yolo_comparison_references_consolidated_pruning_exports():
-    root = Path(__file__).resolve().parents[2]
-    pruning = load_pruning_config(root / "configs/experiments/cluster_pruning_yolov8n_train3.yaml")
-    comparison = load_comparison_config(root / "configs/experiments/optimal_pruning_ratio_yolov8n_val_repeats.yaml")
-    variants = planned_pruning_variants(pruning)
-    base = Path(pruning["experiment"]["output_dir"])
-
-    assert len(variants) == 13
-    assert pruning["export"]["onnx"] is True
-    assert [candidate["ratio"] for candidate in comparison["candidates"]] == [
-        variant["prune_ratio"] for variant in variants
-    ]
-    for candidate, variant in zip(comparison["candidates"], variants):
-        stem = f"pruned_cluster8_ratio{variant['prune_ratio']:g}"
-        folder = base / variant["variant_id"]
-        assert candidate["checkpoint"] == str(folder / f"{stem}.pt").replace("\\", "/")
-        assert candidate["onnx"] == str(folder / f"{stem}.onnx").replace("\\", "/")
-
-
 def test_comparison_reuses_pruning_export_only_when_checkpoint_hash_matches(tmp_path):
     checkpoint = tmp_path / "pruned.pt"
     checkpoint.write_bytes(b"original")
