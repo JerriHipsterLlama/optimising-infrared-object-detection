@@ -1,6 +1,7 @@
 #include "benchmark_runner.hpp"
 
 #include <NvInfer.h>
+#include <NvInferPlugin.h>
 #include <cuda_runtime_api.h>
 
 #include <opencv2/core.hpp>
@@ -17,6 +18,7 @@
 #include <iomanip>
 #include <iostream>
 #include <numeric>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -44,6 +46,31 @@ struct TensorBuffer {
     void* device{nullptr};
 };
 
+// TensorRT calls this when an output's size depends on the input data.
+class OutputAllocator final : public nvinfer1::IOutputAllocator {
+public:
+    void* reallocateOutput(const char*, void*, std::uint64_t size, std::uint64_t) noexcept override {
+        if (size > capacity_) {
+            if (device_) cudaFree(device_);
+            device_ = nullptr;
+            capacity_ = 0;
+            if (cudaMalloc(&device_, static_cast<std::size_t>(size)) != cudaSuccess) return nullptr;
+            capacity_ = size;
+        }
+        // TensorRT may request a zero-byte output; CUDA still needs a valid pointer.
+        if (!device_ && cudaMalloc(&device_, 1) != cudaSuccess) return nullptr;
+        return device_;
+    }
+    void notifyShape(const char*, const nvinfer1::Dims& dims) noexcept override { dims_ = dims; }
+    ~OutputAllocator() override { if (device_) cudaFree(device_); }
+    void* device() const { return device_; }
+    const nvinfer1::Dims& dims() const { return dims_; }
+private:
+    void* device_{nullptr};
+    std::uint64_t capacity_{0};
+    nvinfer1::Dims dims_{};
+};
+
 void check_cuda(cudaError_t status, const char* operation) {
     if (status != cudaSuccess) {
         throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
@@ -53,7 +80,7 @@ void check_cuda(cudaError_t status, const char* operation) {
 std::size_t volume(const nvinfer1::Dims& dims) {
     std::size_t result = 1;
     for (int index = 0; index < dims.nbDims; ++index) {
-        if (dims.d[index] <= 0) {
+        if (dims.d[index] < 0) {
             throw std::runtime_error("Dynamic TensorRT shapes are unsupported; export a fixed batch-1 engine.");
         }
         result *= static_cast<std::size_t>(dims.d[index]);
@@ -195,6 +222,7 @@ void BenchmarkRunner::run() {
     engine_file.read(serialized.data(), static_cast<std::streamsize>(serialized.size()));
 
     Logger logger;
+    if (!initLibNvInferPlugins(&logger, "")) throw std::runtime_error("TensorRT plugin registration failed");
     auto runtime = nvinfer1::createInferRuntime(logger);
     if (!runtime) throw std::runtime_error("TensorRT runtime creation failed");
     auto engine = runtime->deserializeCudaEngine(serialized.data(), serialized.size());
@@ -204,19 +232,36 @@ void BenchmarkRunner::run() {
 
     std::vector<TensorBuffer> tensors;
     tensors.reserve(engine->getNbIOTensors());
+    std::vector<std::unique_ptr<OutputAllocator>> allocators;
+    allocators.reserve(engine->getNbIOTensors());
     TensorBuffer* input = nullptr;
+    // Set the batch dimension before resolving output shapes. Spatial dimensions
+    // must remain fixed in the ONNX export.
+    for (int index = 0; index < engine->getNbIOTensors(); ++index) {
+        const char* name = engine->getIOTensorName(index);
+        if (engine->getTensorIOMode(name) != nvinfer1::TensorIOMode::kINPUT) continue;
+        auto dims = engine->getTensorShape(name);
+        if (dims.nbDims == 4 && dims.d[0] == -1) dims.d[0] = 1;
+        if (!context->setInputShape(name, dims)) throw std::runtime_error("Unable to set batch-1 input shape: " + std::string(name));
+    }
     for (int index = 0; index < engine->getNbIOTensors(); ++index) {
         TensorBuffer tensor;
         tensor.name = engine->getIOTensorName(index);
         tensor.mode = engine->getTensorIOMode(tensor.name.c_str());
-        tensor.dims = engine->getTensorShape(tensor.name.c_str());
+        tensor.dims = context->getTensorShape(tensor.name.c_str());
         tensor.type = engine->getTensorDataType(tensor.name.c_str());
-        tensor.bytes = volume(tensor.dims) * element_size(tensor.type);
-        check_cuda(cudaMalloc(&tensor.device, tensor.bytes), "cudaMalloc");
-        if (!context->setTensorAddress(tensor.name.c_str(), tensor.device)) {
-            release_buffers(tensors);
-            cudaFree(tensor.device);
-            throw std::runtime_error("TensorRT rejected tensor address: " + tensor.name);
+        if (tensor.mode == nvinfer1::TensorIOMode::kOUTPUT) {
+            auto allocator = std::make_unique<OutputAllocator>();
+            if (!context->setOutputAllocator(tensor.name.c_str(), allocator.get()))
+                throw std::runtime_error("TensorRT rejected output allocator: " + tensor.name);
+            allocators.push_back(std::move(allocator));
+        } else {
+            tensor.bytes = volume(tensor.dims) * element_size(tensor.type);
+            check_cuda(cudaMalloc(&tensor.device, tensor.bytes), "cudaMalloc");
+            if (!context->setTensorAddress(tensor.name.c_str(), tensor.device)) {
+                cudaFree(tensor.device);
+                throw std::runtime_error("TensorRT rejected tensor address: " + tensor.name);
+            }
         }
         tensors.push_back(tensor);
         if (tensor.mode == nvinfer1::TensorIOMode::kINPUT) {
@@ -252,6 +297,7 @@ void BenchmarkRunner::run() {
     std::vector<double> d2h_timings;
     std::vector<double> postprocess_timings;
     std::vector<double> total_timings;
+    std::vector<std::vector<nvinfer1::Dims>> sample_shapes;
     preprocess_timings.reserve(options_.iterations);
     h2d_timings.reserve(options_.iterations);
     inference_timings.reserve(options_.iterations);
@@ -280,10 +326,16 @@ void BenchmarkRunner::run() {
         check_cuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
         const auto d2h_start = std::chrono::steady_clock::now();
         std::vector<std::vector<char>> output_data;
+        std::vector<nvinfer1::Dims> output_shapes;
+        std::size_t output_index = 0;
         for (const auto& tensor : tensors) {
             if (tensor.mode != nvinfer1::TensorIOMode::kOUTPUT) continue;
-            output_data.emplace_back(tensor.bytes);
-            check_cuda(cudaMemcpy(output_data.back().data(), tensor.device, tensor.bytes, cudaMemcpyDeviceToHost), "cudaMemcpy device-to-host");
+            const auto& allocator = *allocators.at(output_index++);
+            const auto dims = allocator.dims();
+            const auto bytes = volume(dims) * element_size(tensor.type);
+            output_shapes.push_back(dims);
+            output_data.emplace_back(bytes);
+            if (bytes) check_cuda(cudaMemcpy(output_data.back().data(), allocator.device(), bytes, cudaMemcpyDeviceToHost), "cudaMemcpy device-to-host");
         }
         const auto postprocess_start = std::chrono::steady_clock::now();
         if (measured && !options_.raw_output_directory.empty()) {
@@ -297,6 +349,7 @@ void BenchmarkRunner::run() {
         }
         const auto end = std::chrono::steady_clock::now();
         if (measured) {
+            sample_shapes.push_back(std::move(output_shapes));
             preprocess_timings.push_back(std::chrono::duration<double, std::milli>(h2d_start - preprocess_start).count());
             h2d_timings.push_back(std::chrono::duration<double, std::milli>(inference_start - h2d_start).count());
             inference_timings.push_back(std::chrono::duration<double, std::milli>(d2h_start - inference_start).count());
@@ -307,14 +360,17 @@ void BenchmarkRunner::run() {
     };
 
     for (int iteration = 0; iteration < options_.warmup; ++iteration) run_once(images[static_cast<std::size_t>(iteration) % images.size()], iteration, false);
+    const auto epoch_ms = [] { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); };
+    const auto measurement_start = epoch_ms();
     for (int iteration = 0; iteration < options_.iterations; ++iteration) run_once(images[static_cast<std::size_t>(iteration) % images.size()], iteration, true);
+    const auto measurement_end = epoch_ms();
 
     release_buffers(tensors);
     fs::path metadata_path;
     if (!options_.raw_output_directory.empty()) {
         metadata_path = fs::path(options_.raw_output_directory) / "metadata.json";
         std::ofstream metadata(metadata_path);
-        metadata << "{\n  \"engine_path\": \"" << json_escape(options_.engine_path) << "\",\n  \"images\": [\n";
+        metadata << "{\n  \"engine_path\": \"" << json_escape(options_.engine_path) << "\",\n  \"input_shape\": " << dims_json(input->dims) << ",\n  \"images\": [\n";
         for (std::size_t index = 0; index < images.size(); ++index) {
             metadata << "    {\"path\": \"" << json_escape(images[index].string()) << "\"}" << (index + 1 == images.size() ? "\n" : ",\n");
         }
@@ -341,6 +397,11 @@ void BenchmarkRunner::run() {
                 if (output_index != 0) metadata << ", ";
                 metadata << "\"" << stem.str() << "_output_" << output_index << ".bin\"";
             }
+            metadata << "], \"output_shapes\": [";
+            for (std::size_t index = 0; index < sample_shapes.at(iteration).size(); ++index) {
+                if (index) metadata << ", ";
+                metadata << dims_json(sample_shapes.at(iteration)[index]);
+            }
             metadata << "]}" << (iteration + 1 == options_.iterations ? "\n" : ",\n");
         }
         metadata << "  ]\n}\n";
@@ -356,6 +417,8 @@ void BenchmarkRunner::run() {
            << "  \"warmup\": " << options_.warmup << ",\n"
            << "  \"image_count\": " << images.size() << ",\n"
            << "  \"sample_count\": " << total_timings.size() << ",\n"
+           << "  \"measurement_start_epoch_ms\": " << measurement_start << ",\n"
+           << "  \"measurement_end_epoch_ms\": " << measurement_end << ",\n"
            << "  \"preprocess_mean_ms\": " << mean(preprocess_timings) << ",\n"
            << "  \"h2d_mean_ms\": " << mean(h2d_timings) << ",\n"
            << "  \"inference_mean_ms\": " << mean(inference_timings) << ",\n"
