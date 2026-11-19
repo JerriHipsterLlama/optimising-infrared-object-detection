@@ -1,6 +1,6 @@
 model:
   backend: faster_rcnn
-  checkpoint: artifacts/checkpoints/faster_rcnn_resnet34/resnet34-baseline/weights/best.pt
+  checkpoint: artifacts/checkpoints/faster_rcnn_resnet34/clean_split_20261117/weights/best.pt
   config: configs/models/faster_rcnn_resnet34.yaml
 data:
   dataset_root: data/camel
@@ -13,7 +13,7 @@ validation:
   iou_threshold: 0.5
   half: false
 pruning:
-  ratios: [0.125, 0.25, 0.375, 0.5]
+  ratios: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
   importance: l1
   example_image_size: 336
 experiment:
