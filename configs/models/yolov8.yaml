@@ -10,15 +10,15 @@ model:
 
 training:
   epochs: 200  # Increased from 100 to 200 for thermal data convergence (Ding et al., 2024)
-  batch_size: 32  # Auto batch size based on GPU memory (Ultralytics default)
+  batch_size: 64  # Auto batch size based on GPU memory (Ultralytics default)
   learning_rate: 0.01  # Increased from 0.001 to 0.01 for thermal detection (Ding et al., 2024)
   momentum: 0.937  # SGD momentum (standard YOLOv8 default)
   weight_decay: 0.0005  # L2 regularization (standard YOLOv8 default)
   warmup_epochs: 3
   optimizer: "SGD"
-  patience: 30  # Early stopping patience
+  patience: 50  # Early stopping patience
 
-  num_workers: 4  # DataLoader workers
+  num_workers: 8  # DataLoader workers
   
   # EMA (Exponential Moving Average)
   ema: true
@@ -29,7 +29,7 @@ data:
   train_split: "train"
   val_split: "val"
   test_split: "test"
-  num_workers: 6
+  num_workers: 8
   pin_memory: true
   
   # For YOLO, need to specify number of classes
@@ -63,20 +63,20 @@ augmentation:
   mosaic: 1.0     # Mosaic augmentation mixing ratio
 
 checkpoint:
-  save_interval: 5    # Save checkpoint every N epochs
+  save_interval: 4    # Save checkpoint every N epochs
   resume_from: "models/checkpoints/yolov8m"   # Path to checkpoint directory
   save_best: true     # Save best model
   save_last: true     # Save last model
 
 logging:
   log_file: "logs/train_yolov8m.log"
-  log_interval: 10  # Log metrics every N batches
+  log_interval: 4  # Log metrics every N batches
   save_metrics: true
   metrics_file: "logs/yolov8m_metrics.json"
   tensorboard: false  # Use tensorboard logging
 
 validation:
-  val_interval: 5  # Validate every N epochs
+  val_interval: 4  # Validate every N epochs
   conf_threshold: 0.25  # Confidence threshold for validation
   iou_threshold: 0.6   # IoU threshold for NMS
 

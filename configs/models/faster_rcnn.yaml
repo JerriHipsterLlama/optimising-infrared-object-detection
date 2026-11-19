@@ -60,13 +60,13 @@ checkpoint:
 
 logging:
   log_file: "logs/train_faster_rcnn.log"
-  log_interval: 50  # Log metrics every N batches (increased from 10 for better performance)
+  log_interval: 4  # Log metrics every N batches (increased from 10 for better performance)
   save_metrics: true
   metrics_file: "logs/faster_rcnn_metrics.json"
   tensorboard: true  # Use tensorboard logging
 
 validation:
-  val_interval: 1  # Validate every epoch
+  val_interval: 4  # Validate every epoch
   conf_threshold: 0.25  # Confidence threshold for validation (YOLO standard)
   iou_threshold: 0.5  # IoU threshold for NMS
 

@@ -20,15 +20,14 @@ distillation:
 
 training:
   epochs: 200
-  batch_size: 32
-  seed: 7
-  learning_rate: 0.01
+  batch_size: 16
+  learning_rate: 0.001
   momentum: 0.937
   weight_decay: 0.0005
   warmup_epochs: 3
   optimizer: "SGD"
-  patience: 30
-  num_workers: 4
+  patience: 50
+  num_workers: 8
   ema: true
   ema_tau: 0.999
 
@@ -37,7 +36,7 @@ data:
   train_split: "train"
   val_split: "val"
   test_split: "test"
-  num_workers: 6
+  num_workers: 8
   pin_memory: true
   nc: 4
   names: ["person", "bicycle", "vehicle", "dog"]
@@ -55,20 +54,20 @@ augmentation:
   mosaic: 1.0
 
 checkpoint:
-  save_interval: 5
+  save_interval: 4
   resume_from: "models/checkpoints/yolov8n"
   save_best: true
   save_last: true
 
 logging:
   log_file: "logs/train_yolov8n.log"
-  log_interval: 10
+  log_interval: 4
   save_metrics: true
   metrics_file: "logs/yolov8n_metrics.json"
   tensorboard: false
 
 validation:
-  val_interval: 5
+  val_interval: 4
   conf_threshold: 0.25
   iou_threshold: 0.6
 

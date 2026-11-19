@@ -1,5 +1,5 @@
 model:
-  checkpoint: models/checkpoints/yolov8/train3/weights/best.pt
+  checkpoint: models/checkpoints/yolov8n/clean_split_20261117/weights/best.pt
 data:
   dataset_yaml: data/camel/camel.yaml
   split: val
@@ -13,7 +13,7 @@ validation:
   workers: 0
   rect: true
 pruning:
-  ratios: [0.125, 0.25, 0.375, 0.50]
+  ratios: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
   importance: l1
   example_image_size: 352
 experiment:
