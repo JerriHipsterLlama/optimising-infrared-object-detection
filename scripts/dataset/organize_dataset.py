@@ -4,10 +4,8 @@ Organize CAMEL dataset images and labels into train/val/test splits.
 This script copies images and labels from a staging directory into the 
 proper train/val/test splits for training.
 
-Dataset organization strategy:
-- Train: Seq01, Seq05-Seq17, Seq19-Seq20, Seq23, Seq25-Seq30, Seq02, Seq03, Seq04
-- Val: Seq21
-- Test: Seq15, Seq18
+The authoritative sequence allocation is SPLIT_MAPPING below.
+Use a fresh destination; the organizer does not overwrite existing splits.
 
 Usage:
     python scripts/organize_dataset.py --source data/camel_images --dest data/camel
@@ -26,6 +24,15 @@ SPLIT_MAPPING = {
     'val': ['Seq06', 'Seq09', 'Seq20', 'Seq23'],
     'test': ['Seq15', 'Seq18', 'Seq21'],
 }
+
+
+def ensure_empty_destination(dest_path: Path) -> None:
+    """Refuse to mix a new split with images or labels from an earlier run."""
+    for kind in ('images', 'labels', 'labels_original', 'labels_pascal'):
+        for split in SPLIT_MAPPING:
+            split_dir = dest_path / kind / split
+            if split_dir.is_dir() and any(path.is_file() for path in split_dir.rglob('*')):
+                raise ValueError(f"Destination contains non-empty split data: {split_dir}")
 
 
 def organize_images(source_dir: str, dest_dir: str):
@@ -182,6 +189,8 @@ def main():
     )
     
     args = parser.parse_args()
+
+    ensure_empty_destination(Path(args.dest))
     
     print("=" * 60)
     print("CAMEL Dataset Organization")

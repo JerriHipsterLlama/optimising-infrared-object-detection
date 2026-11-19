@@ -50,7 +50,7 @@ def remap_class_id(original_class_id: int) -> int:
 
 
 
-def convert_sequence_labels_to_image_labels(labels_dir: str, split: str = "train"):
+def convert_sequence_labels_to_image_labels(labels_dir: str, split: str = "train", output_dir=None):
     """
     Convert CAMEL per-sequence label files to per-image YOLO format label files.
     
@@ -68,7 +68,7 @@ def convert_sequence_labels_to_image_labels(labels_dir: str, split: str = "train
         split (str): Dataset split ('train', 'val', 'test'). Default: 'train'
     """
     labels_original_path = Path(labels_dir) / "labels_original" / split
-    labels_output_path = Path(labels_dir) / "labels" / split
+    labels_output_path = Path(output_dir) if output_dir is not None else Path(labels_dir) / "labels" / split
     images_path = Path(labels_dir) / "images" / split
     
     # CAMEL infrared image dimensions
@@ -139,17 +139,18 @@ def convert_sequence_labels_to_image_labels(labels_dir: str, split: str = "train
                 # Remap class ID to 0-indexed YOLO format
                 class_id_remapped = remap_class_id(class_id)
                 
-                # Convert from top-left + size to center + normalized size
-                x_center = (x_topleft + width / 2) / IMG_WIDTH
-                y_center = (y_topleft + height / 2) / IMG_HEIGHT
-                width_norm = width / IMG_WIDTH
-                height_norm = height / IMG_HEIGHT
-                
-                # Clamp to [0, 1]
-                x_center = max(0.0, min(1.0, x_center))
-                y_center = max(0.0, min(1.0, y_center))
-                width_norm = max(0.0, min(1.0, width_norm))
-                height_norm = max(0.0, min(1.0, height_norm))
+                # Clip corners in pixel space, exactly as the Pascal converter does.
+                x1 = max(0.0, min(IMG_WIDTH, x_topleft))
+                y1 = max(0.0, min(IMG_HEIGHT, y_topleft))
+                x2 = max(0.0, min(IMG_WIDTH, x_topleft + width))
+                y2 = max(0.0, min(IMG_HEIGHT, y_topleft + height))
+                if x2 <= x1 or y2 <= y1:
+                    continue
+
+                x_center = (x1 + x2) / (2 * IMG_WIDTH)
+                y_center = (y1 + y2) / (2 * IMG_HEIGHT)
+                width_norm = (x2 - x1) / IMG_WIDTH
+                height_norm = (y2 - y1) / IMG_HEIGHT
                 
                 # Create image name: Seq##_XXXXXX (frame number is 1-indexed in annotations)
                 img_name = f"{seq_name}_{frame_num:06d}"
@@ -221,15 +222,24 @@ def main():
         choices=['train', 'val', 'test', 'all'],
         help='Dataset split to convert (default: train)',
     )
+
+    parser.add_argument(
+        '--output-root',
+        type=Path,
+        default=None,
+        help='Write split folders under this directory instead of data/camel/labels.',
+    )
     
     args = parser.parse_args()
     
     if args.split == 'all':
         for split in ['train', 'val', 'test']:
-            convert_sequence_labels_to_image_labels(args.data_dir, split)
+            output_dir = args.output_root / split if args.output_root else None
+            convert_sequence_labels_to_image_labels(args.data_dir, split, output_dir=output_dir)
             print()
     else:
-        convert_sequence_labels_to_image_labels(args.data_dir, args.split)
+        output_dir = args.output_root / args.split if args.output_root else None
+        convert_sequence_labels_to_image_labels(args.data_dir, args.split, output_dir=output_dir)
 
 
 if __name__ == '__main__':
