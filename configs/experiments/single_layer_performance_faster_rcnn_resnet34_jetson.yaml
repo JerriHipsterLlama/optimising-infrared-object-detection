@@ -1,6 +1,6 @@
 model:
   backend: faster_rcnn
-  checkpoint: artifacts/checkpoints/faster_rcnn_resnet34/resnet34-baseline/weights/best.pt
+  checkpoint: artifacts/checkpoints/faster_rcnn_resnet34/clean_split_20261117/weights/best.pt
   config: configs/models/faster_rcnn_resnet34.yaml
 data:
   dataset_root: data/camel
@@ -21,21 +21,9 @@ runtime:
 screening:
   warmup: 20
   iterations: 100
-  # COMPLETE ResNet34 candidates from faster_rcnn_resnet34_accuracy_sensitivity.
+  # Four independently pruneable candidates spanning the ResNet34 stages.
   layer_patterns:
-    - backbone.body.layer2.3.conv1
-    - backbone.body.layer3.5.conv1
-    - backbone.body.layer3.0.conv1
-    - backbone.body.layer2.0.conv1
-    - backbone.body.layer3.4.conv1
-    - backbone.body.layer2.2.conv1
-    - backbone.body.layer2.1.conv1
-    - backbone.body.layer3.3.conv1
-    - backbone.body.layer3.1.conv1
-    - backbone.body.layer4.2.conv1
-    - backbone.body.layer4.0.conv1
-    - backbone.body.layer1.1.conv1
-    - backbone.body.layer3.2.conv1
-    - backbone.body.layer4.1.conv1
-    - backbone.body.layer1.0.conv1
     - backbone.body.layer1.2.conv1
+    - backbone.body.layer2.2.conv1
+    - backbone.body.layer3.3.conv1
+    - backbone.body.layer4.1.conv1

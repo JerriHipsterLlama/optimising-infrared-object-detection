@@ -58,13 +58,13 @@ checkpoint:
 
 logging:
   log_file: "logs/train_faster_rcnn_resnet34.log"
-  log_interval: 4
+  log_interval: 1
   save_metrics: true
   metrics_file: "logs/faster_rcnn_resnet34_metrics.json"
   tensorboard: true
 
 validation:
-  val_interval: 4
+  val_interval: 1
   conf_threshold: 0.25
   iou_threshold: 0.5
 

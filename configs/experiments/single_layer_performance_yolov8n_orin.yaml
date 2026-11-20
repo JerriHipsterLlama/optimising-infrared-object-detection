@@ -1,5 +1,5 @@
 model:
-  checkpoint: models/checkpoints/yolov8/train3/weights/best.pt
+  checkpoint: models/checkpoints/yolov8n/clean_split_20261117/weights/best.pt
 data:
   dataset_yaml: data/camel/camel.yaml
   split: val
@@ -21,20 +21,9 @@ screening:
   iterations: 100
   layer_patterns:
     # Backbone
-    - model.4.m.1.cv1.conv
-    - model.5.conv
     - model.6.m.0.cv1.conv
-    - model.6.m.1.cv1.conv
-    - model.7.conv
-    - model.8.cv2.conv
-    - model.8.m.0.cv1.conv
-    - model.9.cv2.conv
     # Neck
-    - model.12.m.0.cv1.conv
-    - model.15.m.0.cv1.conv
-    - model.16.conv
-    - model.18.cv2.conv
-    - model.18.m.0.cv1.conv
     - model.19.conv
     - model.21.cv2.conv
-    - model.21.m.0.cv1.conv
+    # Detect head
+    - model.22.cv2.2.1.conv
