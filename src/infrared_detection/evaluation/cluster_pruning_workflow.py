@@ -12,6 +12,7 @@ import yaml
 from infrared_detection.compression.pruning.cluster_probe import run_filterwise_probe
 from infrared_detection.compression.pruning.cluster_selection import plan_low_importance_clusters
 from infrared_detection.compression.pruning.importance import minimum_weight_scores
+from infrared_detection.compression.pruning.unit_discovery import capture_detect_contract, validate_detect_contract
 from infrared_detection.evaluation.artifacts import write_experiment_manifest, write_metrics_csv
 
 
@@ -234,6 +235,12 @@ def build_pruned_checkpoint(
     if image_size <= 0:
         raise ValueError("experiment.image_size must be positive")
     aligned_image_size = ((image_size + 31) // 32) * 32
+    example_input = torch.zeros(1, 3, aligned_image_size, aligned_image_size)
+    head_pruning = any(layer.startswith("model.22.") for layer in layers)
+    if head_pruning:
+        model.eval()
+        with torch.no_grad():
+            baseline_contract = capture_detect_contract(model, model(example_input))
     before = {
         "parameter_count": _parameter_count(model),
         "serialized_bytes": source_checkpoint.stat().st_size,
@@ -260,12 +267,16 @@ def build_pruned_checkpoint(
         planned_clusters[layer] = list(prune_indices)
         pruned_model = run_filterwise_probe(
             pruned_model,
-            torch.zeros(1, 3, aligned_image_size, aligned_image_size),
+            example_input,
             layer,
             prune_indices,
         )
     if not any(planned_clusters.values()):
         raise ValueError("Configured prune ratio produces no complete clusters for any candidate layer.")
+    if head_pruning:
+        pruned_model.eval()
+        with torch.no_grad():
+            validate_detect_contract(baseline_contract, pruned_model, pruned_model(example_input))
     if hasattr(model_wrapper, "model"):
         model_wrapper.model = pruned_model
     else:

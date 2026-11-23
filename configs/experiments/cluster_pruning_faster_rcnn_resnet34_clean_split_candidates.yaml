@@ -1,0 +1,42 @@
+model:
+  architecture: faster_rcnn_resnet34
+  checkpoint: artifacts/checkpoints/faster_rcnn_resnet34/clean_split_20261117/weights/best.pt
+  config: configs/models/faster_rcnn_resnet34.yaml
+
+data:
+  dataset_root: data/camel
+
+runtime:
+  device: "0"
+
+pruning:
+  # Selected at 50% on the older baseline checkpoint; reconfirm on clean split.
+  candidate_layers:
+    - backbone.body.layer1.0.conv1
+    - backbone.body.layer1.1.conv1
+    - backbone.body.layer1.2.conv1
+    - backbone.body.layer2.0.conv1
+    - backbone.body.layer2.1.conv1
+    - backbone.body.layer2.2.conv1
+    - backbone.body.layer3.0.conv1
+    - backbone.body.layer3.1.conv1
+    - backbone.body.layer3.2.conv1
+    - backbone.body.layer3.3.conv1
+    - backbone.body.layer3.4.conv1
+    - backbone.body.layer3.5.conv1
+    - backbone.body.layer4.0.conv1
+    - backbone.body.layer4.1.conv1
+    - backbone.body.layer4.2.conv1
+  cluster_size: 8
+  # Retained from the old final workflow; 60% was not screened independently.
+  prune_ratios: [0.57]
+  # prune_ratios: [0.54, 0.55, 0.56, 0.57, 0.58, 0.59, 0.6]
+  importance: minimum_weight
+
+export:
+  onnx: true
+
+experiment:
+  # output_dir: runs/experiments/cluster_pruning_faster_rcnn_resnet34_clean_split_candidates
+  output_dir: runs/experiments/cluster_pruning_faster_rcnn_resnet34_clean_split_candidates_final
+  image_size: 336

@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
+import re
+
 import torch
 from torch import nn
 
 from .cluster_selection import ClusterSpec
 from .dependency_graph import build_yolo_dependency_graph
 from .yolo_pruner import prune_yolo_channels
-
-_YOLO_DETECTION_HEAD_PREFIX = "model.22"
-
 
 def make_keep_mask(output_channels: int, prune_indices: tuple[int, ...]) -> torch.Tensor:
     """Return a boolean mask that removes exactly ``prune_indices``."""
@@ -34,10 +33,8 @@ def run_filterwise_probe(
 ) -> nn.Module:
     """Physically remove an explicit set of output filters from one layer."""
 
-    if layer_name == _YOLO_DETECTION_HEAD_PREFIX or layer_name.startswith(
-        f"{_YOLO_DETECTION_HEAD_PREFIX}."
-    ):
-        raise ValueError(f"Filter-wise probes cannot target detection head module {layer_name}.")
+    if re.fullmatch(r"model\.22\.(?:cv[23]\.\d+\.2|dfl\.conv)", layer_name):
+        raise ValueError(f"Filter-wise probes cannot target detection output module {layer_name}.")
     graph = build_yolo_dependency_graph(model, example_input)
     module = graph.modules[layer_name]
     output_channels = int(module.weight.shape[0])
