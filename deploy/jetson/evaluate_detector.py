@@ -299,7 +299,7 @@ def main():
     parser.add_argument("--output", required=True, help="New directory for this model's results")
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--warmup", type=int, default=20)
-    parser.add_argument("--interval-ms", type=int, default=1000)
+    parser.add_argument("--interval-ms", type=int, default=100)
     parser.add_argument("--confidence", type=float, default=0.001, help="Minimum score retained for AP")
     parser.add_argument("--nms-iou", type=float, default=0.7)
     parser.add_argument("--recall-confidence", type=float, default=0.25)

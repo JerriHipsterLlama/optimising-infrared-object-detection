@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import io
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,6 +13,14 @@ SCRIPT = Path(__file__).resolve().parents[1] / "evaluate_detector.py"
 spec = importlib.util.spec_from_file_location("evaluate_detector", SCRIPT)
 jetson = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(jetson)
+
+
+def test_cli_uses_100ms_sampling_by_default(monkeypatch):
+    captured = []
+    monkeypatch.setattr(jetson, 'run', captured.append)
+    monkeypatch.setattr(sys, 'argv', ['evaluate_detector.py', '--onnx', 'model.onnx', '--family', 'yolo', '--images', 'images', '--labels', 'labels', '--output', 'out'])
+    jetson.main()
+    assert captured[0].interval_ms == 100
 
 
 def test_yolo_decode_keeps_classes_and_applies_class_aware_nms():

@@ -76,7 +76,7 @@ def test_default_source_is_relative_to_script_location(tmp_path, shell):
     script = tmp_path / 'deploy' / 'jetson' / 'copy_models_to_jetson.ps1'
     script.parent.mkdir(parents=True)
     shutil.copy2(SCRIPT, script)
-    source = tmp_path / 'models' / 'final'
+    source = tmp_path / 'models' / 'final' / 'clean_split_20261117'
     source.mkdir(parents=True)
     expected = source / 'example.onnx'
     expected.write_bytes(b'model')
@@ -88,7 +88,9 @@ function scp {{ $global:SCPArgs = @($args); $global:LASTEXITCODE = 0 }}
 '''
     result = subprocess.run([shell, '-NoProfile', '-Command', code], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert str(expected) in json.loads(result.stdout.splitlines()[-1])
+    arguments = json.loads(result.stdout.splitlines()[-1])
+    assert str(expected) in arguments
+    assert arguments[-1] == 'nano@192.168.0.183:Projects/optimising-infrared-object-detection/models/final/clean_split_20261117/'
 
 
 @pytest.mark.skipif(not Path('C:/Program Files/Git/bin/bash.exe').exists(), reason='Git Bash is unavailable')
@@ -96,7 +98,7 @@ def test_real_remote_shell_refuses_nonempty_directory(tmp_path):
     source = tmp_path / 'source'
     source.mkdir()
     (source / 'model.onnx').write_bytes(b'model')
-    destination = tmp_path / 'remote' / 'models' / 'final'
+    destination = tmp_path / 'remote' / 'Projects' / 'optimising-infrared-object-detection' / 'models' / 'final' / 'clean_split_20261117'
     destination.mkdir(parents=True)
     existing = destination / 'existing.txt'
     existing.write_text('keep', encoding='utf-8')
@@ -130,7 +132,7 @@ function scp {{ $global:LASTEXITCODE = 0 }}
 '''
     result = subprocess.run(['pwsh', '-NoProfile', '-Command', code], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert (remote / 'models' / 'final').is_dir()
+    assert (remote / 'Projects' / 'optimising-infrared-object-detection' / 'models' / 'final' / 'clean_split_20261117').is_dir()
 
 
 @pytest.mark.skipif(not Path('C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe').exists()
@@ -167,7 +169,7 @@ def test_windows_powershell_native_ssh_argument_checks_empty_and_nonempty_direct
     empty = subprocess.run(['C:/Program Files/Git/bin/bash.exe', '-c', remote_command], cwd=remote,
                            capture_output=True, text=True)
     assert empty.returncode == 0, f'Empty destination rejected: {empty.stderr}; command={remote_command}'
-    existing = remote / 'models' / 'final' / '.existing file.txt'
+    existing = remote / 'Projects' / 'optimising-infrared-object-detection' / 'models' / 'final' / 'clean_split_20261117' / '.existing file.txt'
     existing.write_text('keep', encoding='utf-8')
     (existing.parent / 'second file.txt').write_text('also keep', encoding='utf-8')
     occupied = subprocess.run(['C:/Program Files/Git/bin/bash.exe', '-c', remote_command], cwd=remote,

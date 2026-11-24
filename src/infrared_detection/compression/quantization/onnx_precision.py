@@ -251,6 +251,7 @@ def prepare_precision_onnx(
         activation_type=QuantType.QInt8,
         weight_type=QuantType.QInt8,
         calibrate_method=calibration_methods[calibration_method],
+        extra_options={"ActivationSymmetric": True, "WeightSymmetric": True, "QuantizeBias": False},
     )
     if not output.is_file():
         raise FileNotFoundError(f"ONNX Runtime INT8 conversion did not write output: {output}")
@@ -262,6 +263,9 @@ def prepare_precision_onnx(
         "input_path": str(source.resolve()),
         "output_path": str(output.resolve()),
         "quantization_mode": "QDQ",
+        "activation_symmetric": True,
+        "weight_symmetric": True,
+        "quantize_bias": False,
         "calibration_method": calibration_method,
         "calibration_source": str(getattr(calibration_reader, "image_dir", "")),
         "calibration_sample_count": sample_count,

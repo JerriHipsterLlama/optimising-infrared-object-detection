@@ -24,7 +24,7 @@ python3 deploy/jetson/evaluate_detector.py \
   --output runs/jetson_results/yolov8n_baseline_fp32
 ```
 
-For Faster R-CNN, use `--family faster_rcnn`, select its ONNX path (for example `faster_rcnn_resnet34/pruned/model_int8_selective.onnx`) and a distinct output directory. Repeat the command for each model and precision you intend to compare. `--repeats` defaults to 5, `--warmup` to 20, and `--interval-ms` to 1000.
+For Faster R-CNN, use `--family faster_rcnn`, select its ONNX path (for example `faster_rcnn_resnet34/pruned/model_int8_selective.onnx`) and a distinct output directory. Repeat the command for each model and precision you intend to compare. `--repeats` defaults to 5, `--warmup` to 20, and `--interval-ms` to 100 (10 Hz). An explicit `--interval-ms` overrides the default.
 
 Each run retains raw tensor files, benchmark JSON, runner log and `tegrastats.log`. `provenance.json` records the ONNX, engine and runner hashes, paths, package versions, settings and engine-build command. `results.csv` has one row per repeat, including failures; `summary.csv` has the mean and sample standard deviation over completed repeats and reports how many completed. Raw outputs can consume considerable disk space, especially across all models and repeats.
 
