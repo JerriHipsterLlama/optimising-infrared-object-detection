@@ -1,4 +1,4 @@
-# YOLOv8n Training Configuration
+# YOLOv8m Training Configuration
 # Optimized for infrared object detection on CAMEL dataset
 # Image size: 336x256, Grayscale
 
@@ -9,9 +9,9 @@ model:
   device: 0  # GPU device index (0 for single GPU)
 
 training:
-  epochs: 200  # Increased from 100 to 200 for thermal data convergence (Ding et al., 2024)
-  batch_size: 32  # Auto batch size based on GPU memory (Ultralytics default)
-  learning_rate: 0.01  # Increased from 0.001 to 0.01 for thermal detection (Ding et al., 2024)
+  epochs: 200
+  batch_size: 16
+  learning_rate: 0.001
   momentum: 0.937  # SGD momentum (standard YOLOv8 default)
   weight_decay: 0.0005  # L2 regularization (standard YOLOv8 default)
   warmup_epochs: 3
@@ -37,8 +37,7 @@ data:
   names: ["person", "bicycle", "vehicle", "dog"]  # Class names
 
 augmentation:
-  # Ultralytics YOLOv8n defaults for infrared object detection
-  # These must be synchronized with configs/models/faster_rcnn.yaml
+  # Ultralytics YOLOv8m settings for infrared object detection
   
   # Rotation degrees (±rotation)
   degrees: 15.0
@@ -57,7 +56,7 @@ augmentation:
   flipud: 0.0     # Vertical flip probability (0% - disabled for thermal)
   
   # Occlusion/Cutout
-  erasing: 0    # Cutout probability (40%)
+  erasing: 0    # Cutout disabled
   
   # Batch augmentation (applied at batch level in YOLOv8)
   mosaic: 1.0     # Mosaic augmentation mixing ratio
@@ -76,14 +75,14 @@ logging:
   tensorboard: false  # Use tensorboard logging
 
 validation:
-  val_interval: 4  # Validate every N epochs
+  val_interval: 1  # Validate every N epochs
   conf_threshold: 0.25  # Confidence threshold for validation
   iou_threshold: 0.6   # IoU threshold for NMS
 
 export:
   onnx: true
   onnx_opset: 14
-  onnx_path: "models/weights/yolov8n.onnx"
+  onnx_path: "models/weights/yolov8m.onnx"
   
   tensorrt: false  # Requires CUDA
-  tensorrt_path: "models/weights/yolov8n.trt"
+  tensorrt_path: "models/weights/yolov8m.trt"

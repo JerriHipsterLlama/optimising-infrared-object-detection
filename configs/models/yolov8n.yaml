@@ -67,7 +67,7 @@ logging:
   tensorboard: false
 
 validation:
-  val_interval: 4
+  val_interval: 1
   conf_threshold: 0.25
   iou_threshold: 0.6
 

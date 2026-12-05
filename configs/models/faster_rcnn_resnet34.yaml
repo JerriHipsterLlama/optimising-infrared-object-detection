@@ -24,10 +24,10 @@ distillation:
     lambda_fgd: 0.0000005
 
 training:
-  epochs: 400
+  epochs: 200
   batch_size: 16
   seed: 7
-  learning_rate: 0.005
+  learning_rate: 0.001
   momentum: 0.937
   weight_decay: 0.0005
   warmup_epochs: 3
@@ -44,7 +44,7 @@ data:
   train_split: "train"
   val_split: "val"
   test_split: "test"
-  num_workers: 8
+  num_workers: 6
   pin_memory: true
   cache_images: false
   prefetch_factor: 8
