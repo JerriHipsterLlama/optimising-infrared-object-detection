@@ -72,6 +72,15 @@ def resolve_training_device(device: str | int | None) -> str | int:
     return device_index
 
 
+def resolve_resume_checkpoint(checkpoint_dir: Path, name: str) -> Path:
+    """Select the named run's last checkpoint for Ultralytics resume."""
+
+    checkpoint = checkpoint_dir / name / "weights" / "last.pt"
+    if not checkpoint.is_file():
+        raise FileNotFoundError(f"No resumable YOLO checkpoint found: {checkpoint}")
+    return checkpoint
+
+
 def seed_everything(seed: int) -> None:
     """Seed Python, NumPy, and PyTorch for repeatable experiments."""
 
@@ -428,7 +437,9 @@ def train_yolov8(
         return checkpoint_dir / name
 
     # Initialize model only after dry-run validation has completed.
-    model = YOLO(config['model']['name'])
+    model_source = (resolve_resume_checkpoint(checkpoint_dir, name)
+                    if resume else config['model']['name'])
+    model = YOLO(str(model_source))
 
     # Train with settings from config; the normal trainer remains the default.
     train_options = dict(

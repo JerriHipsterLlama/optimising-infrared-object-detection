@@ -114,6 +114,21 @@ def test_yolo_training_dry_run_uses_checkpoint_directory_from_model_config(tmp_p
     assert output == checkpoint_dir.resolve() / "baseline"
 
 
+def test_yolo_resume_uses_last_checkpoint_from_named_run(tmp_path):
+    from infrared_detection.models.yolov8.training import resolve_resume_checkpoint
+
+    other = tmp_path / "other" / "weights" / "last.pt"
+    other.parent.mkdir(parents=True)
+    other.touch()
+    with pytest.raises(FileNotFoundError):
+        resolve_resume_checkpoint(tmp_path, "aligned")
+
+    selected = tmp_path / "aligned" / "weights" / "last.pt"
+    selected.parent.mkdir(parents=True)
+    selected.touch()
+    assert resolve_resume_checkpoint(tmp_path, "aligned") == selected
+
+
 def test_faster_rcnn_training_uses_configured_checkpoint_root():
     from infrared_detection.models.faster_rcnn.training import resolve_checkpoint_root
 
