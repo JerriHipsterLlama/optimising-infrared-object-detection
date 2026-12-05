@@ -21,6 +21,7 @@ tests/unit/*
 !tests/unit/test_pruning_ratio_comparison.py
 !tests/unit/test_fgd_distillation.py
 !tests/unit/test_faster_rcnn_pruned_distillation.py
+!tests/unit/test_faster_rcnn_coco_metrics.py
 !tests/unit/test_fgd_step_schedule.py
 Ultralytics/*
 .pytest-*

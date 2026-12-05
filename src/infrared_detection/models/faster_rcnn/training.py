@@ -32,7 +32,7 @@ Training outputs saved to: artifacts/checkpoints/faster_rcnn/{name}/
     - metrics.json - Training metrics history (detailed)
     - results.txt - Final results summary
     - weights/
-        - best.pt - Best validation loss checkpoint
+        - best.pt - Best checkpoint by the configured validation selection metric
         - best.onnx - Exported ONNX model (from best.pt)
         - last.pt - Last training epoch
         - epochX.pt - Periodic checkpoints
@@ -48,7 +48,6 @@ import json
 import logging
 import random
 import time
-from collections import defaultdict
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
@@ -70,12 +69,12 @@ from torchvision.models.detection import (
 from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
 from torchvision.ops import MultiScaleRoIAlign
 from torchvision.models.detection.rpn import AnchorGenerator
-from torchvision.ops import box_iou
 
 from tqdm import tqdm
 
 from infrared_detection.common import load_config
 from infrared_detection.data import CAMELDataset
+from infrared_detection.evaluation.coco_metrics import compute_detection_metrics
 from infrared_detection.distillation.fgd import (
     FGDPyramidLoss,
     fgd_loss_options,
@@ -794,250 +793,6 @@ def validate(model, data_loader, device, config: dict, epoch: int, logger, ema=N
     }
 
 # ==============================================================================
-# METRICS COMPUTATION
-# ==============================================================================
-
-def compute_detection_metrics(predictions, targets, iou_threshold=0.5, conf_threshold=0.25, num_classes=5):
-    """
-    Compute detection metrics similar to YOLO: Precision, Recall, mAP50, mAP50-95.
-
-    Args:
-        predictions: List of dicts with keys 'boxes', 'labels', 'scores' for each image
-        targets: List of dicts with keys 'boxes', 'labels' for each image
-        iou_threshold: IoU threshold for mAP50 (default: 0.5)
-        conf_threshold: Confidence threshold for filtering predictions
-        num_classes: Number of classes (including background)
-
-    Returns:
-        Dict with metrics: precision, recall, mAP50, mAP50-95, per-class metrics
-    """
-    def match_predictions_to_targets(filtered_preds, targets, iou_thresh):
-        """
-        Match predictions to ground truth targets at a given IoU threshold.
-
-        Returns:
-            all_detections: dict mapping class_id to list of (confidence, is_true_positive) tuples
-            all_ground_truths: dict mapping class_id to count of ground truth boxes
-        """
-        all_detections = defaultdict(list)
-        all_ground_truths = defaultdict(int)
-
-        for pred, target in zip(filtered_preds, targets):
-            pred_boxes = pred['boxes'].cpu()
-            pred_labels = pred['labels'].cpu()
-            pred_scores = pred['scores'].cpu()
-
-            target_boxes = target['boxes'].cpu()
-            target_labels = target['labels'].cpu()
-
-            # Track which ground truth boxes have been matched
-            matched_gt = set()
-
-            # Sort predictions by confidence (descending)
-            if len(pred_scores) > 0:
-                sorted_indices = torch.argsort(pred_scores, descending=True)
-                pred_boxes = pred_boxes[sorted_indices]
-                pred_labels = pred_labels[sorted_indices]
-                pred_scores = pred_scores[sorted_indices]
-
-            # Count ground truth boxes per class
-            for label in target_labels:
-                all_ground_truths[label.item()] += 1
-
-            # Match predictions to ground truths
-            for pred_box, pred_label, pred_score in zip(pred_boxes, pred_labels, pred_scores):
-                pred_class = pred_label.item()
-
-                # Find matching ground truth boxes of the same class
-                class_mask = target_labels == pred_label
-                if class_mask.sum() == 0:
-                    # No ground truth of this class -> false positive
-                    all_detections[pred_class].append((pred_score.item(), False))
-                    continue
-
-                # Compute IoU with all ground truth boxes of the same class
-                gt_boxes_same_class = target_boxes[class_mask]
-                ious = box_iou(pred_box.unsqueeze(0), gt_boxes_same_class)[0]
-
-                # Find best matching ground truth
-                best_iou, best_gt_idx = ious.max(0)
-
-                # Map back to original index
-                class_indices = torch.where(class_mask)[0]
-                original_gt_idx = class_indices[best_gt_idx].item()
-
-                # Check if this is a true positive
-                if best_iou >= iou_thresh and original_gt_idx not in matched_gt:
-                    all_detections[pred_class].append((pred_score.item(), True))
-                    matched_gt.add(original_gt_idx)
-                else:
-                    all_detections[pred_class].append((pred_score.item(), False))
-
-        return all_detections, all_ground_truths
-
-    def compute_ap_from_detections(all_detections, all_ground_truths, num_classes):
-        """Compute AP for all classes from detection results."""
-        total_ap = 0.0
-        num_classes_present = 0
-
-        for class_id in range(1, num_classes):  # Skip background (class 0)
-            detections = all_detections.get(class_id, [])
-            num_gt = all_ground_truths.get(class_id, 0)
-
-            if num_gt == 0:
-                # No ground truth for this class
-                continue
-
-            num_classes_present += 1
-
-            # Sort by confidence
-            detections = sorted(detections, key=lambda x: x[0], reverse=True)
-
-            # Compute precision and recall at each threshold
-            tp_cumsum = 0
-            fp_cumsum = 0
-            precisions = []
-            recalls = []
-
-            for conf, is_tp in detections:
-                if is_tp:
-                    tp_cumsum += 1
-                else:
-                    fp_cumsum += 1
-
-                precision = tp_cumsum / (tp_cumsum + fp_cumsum) if (tp_cumsum + fp_cumsum) > 0 else 0
-                recall = tp_cumsum / num_gt if num_gt > 0 else 0
-
-                precisions.append(precision)
-                recalls.append(recall)
-
-            # Compute AP using 11-point interpolation
-            if len(precisions) > 0:
-                recall_thresholds = np.linspace(0, 1, 11)
-                interpolated_precisions = []
-                for r_threshold in recall_thresholds:
-                    valid_precisions = [p for p, r in zip(precisions, recalls) if r >= r_threshold]
-                    if valid_precisions:
-                        interpolated_precisions.append(max(valid_precisions))
-                    else:
-                        interpolated_precisions.append(0.0)
-                ap = np.mean(interpolated_precisions)
-            else:
-                ap = 0.0
-
-            total_ap += ap
-
-        # Average AP across classes
-        if num_classes_present > 0:
-            return total_ap / num_classes_present, num_classes_present
-        else:
-            return 0.0, 0
-
-    # Filter predictions by confidence
-    filtered_preds = []
-    for pred in predictions:
-        mask = pred['scores'] >= conf_threshold
-        filtered_preds.append({
-            'boxes': pred['boxes'][mask],
-            'labels': pred['labels'][mask],
-            'scores': pred['scores'][mask],
-        })
-
-    # Compute mAP50-95 (average over IoU thresholds 0.5:0.05:0.95)
-    iou_thresholds = np.arange(0.5, 1.0, 0.05)
-    ap_values = []
-
-    for iou_thresh in iou_thresholds:
-        detections, ground_truths = match_predictions_to_targets(filtered_preds, targets, iou_thresh)
-        ap, _ = compute_ap_from_detections(detections, ground_truths, num_classes)
-        ap_values.append(ap)
-
-    mAP50 = ap_values[0]  # First IoU threshold is 0.5
-    mAP50_95 = np.mean(ap_values)
-
-    # Compute final precision, recall, and per-class metrics at IoU=0.5
-    all_detections, all_ground_truths = match_predictions_to_targets(filtered_preds, targets, iou_threshold)
-
-    # Compute per-class metrics
-    class_metrics = {}
-    total_precision = 0.0
-    total_recall = 0.0
-    classes_found = 0
-
-    for class_id in range(1, num_classes):
-        detections = all_detections.get(class_id, [])
-        num_gt = all_ground_truths.get(class_id, 0)
-
-        if num_gt == 0:
-            continue
-
-        classes_found += 1
-        detections = sorted(detections, key=lambda x: x[0], reverse=True)
-
-        tp_cumsum = 0
-        fp_cumsum = 0
-        precisions = []
-        recalls = []
-
-        for conf, is_tp in detections:
-            if is_tp:
-                tp_cumsum += 1
-            else:
-                fp_cumsum += 1
-
-            precision = tp_cumsum / (tp_cumsum + fp_cumsum) if (tp_cumsum + fp_cumsum) > 0 else 0
-            recall = tp_cumsum / num_gt if num_gt > 0 else 0
-
-            precisions.append(precision)
-            recalls.append(recall)
-
-        if len(precisions) > 0:
-            final_precision = precisions[-1]
-            final_recall = recalls[-1]
-
-            # Compute AP50 for this class
-            recall_thresholds = np.linspace(0, 1, 11)
-            interpolated_precisions = []
-            for r_threshold in recall_thresholds:
-                valid_precisions = [p for p, r in zip(precisions, recalls) if r >= r_threshold]
-                if valid_precisions:
-                    interpolated_precisions.append(max(valid_precisions))
-                else:
-                    interpolated_precisions.append(0.0)
-            ap50 = np.mean(interpolated_precisions)
-        else:
-            final_precision = 0.0
-            final_recall = 0.0
-            ap50 = 0.0
-
-        class_metrics[class_id] = {
-            'precision': final_precision,
-            'recall': final_recall,
-            'ap50': ap50,
-        }
-
-        total_precision += final_precision
-        total_recall += final_recall
-
-    # Average metrics across classes
-    if classes_found > 0:
-        avg_precision = total_precision / classes_found
-        avg_recall = total_recall / classes_found
-    else:
-        avg_precision = 0.0
-        avg_recall = 0.0
-
-    return {
-        'precision': avg_precision,
-        'recall': avg_recall,
-        'mAP50': mAP50,
-        'mAP50_95': mAP50_95,
-        'class_metrics': class_metrics,
-        'num_classes_present': len([c for c in range(1, num_classes) if all_ground_truths.get(c, 0) > 0]),
-    }
-
-
-# ==============================================================================
 # OUTPUT AND CHECKPOINTING
 # ==============================================================================
 
@@ -1502,6 +1257,10 @@ def train_faster_rcnn(
     # Initialize training state
     start_epoch = 0
     best_val_loss = float('inf')
+    selection_metric = config['training'].get('selection_metric', 'val_loss')
+    if selection_metric not in {'val_loss', 'map50_95'}:
+        raise ValueError(f"Unsupported training.selection_metric: {selection_metric!r}")
+    best_selection_score = float('-inf')
     metrics_history = {
         'train_loss': [],
         'train_loss_classifier': [],
@@ -1561,6 +1320,13 @@ def train_faster_rcnn(
             start_epoch = checkpoint['epoch'] + 1
             best_val_loss = checkpoint.get('best_val_loss', float('inf'))
             metrics_history = checkpoint.get('metrics_history', metrics_history)
+            if selection_metric == 'val_loss':
+                best_selection_score = -best_val_loss
+            else:
+                previous_scores = [
+                    score for score in metrics_history['val_mAP50_95'] if np.isfinite(score)
+                ]
+                best_selection_score = max(previous_scores, default=float('-inf'))
 
             # Estimate cumulative time
             cumulative_time = len(metrics_history.get('train_loss', [])) * 120.0
@@ -1665,12 +1431,14 @@ def train_faster_rcnn(
                 f'{current_lr:.6f}',
             ])
 
-        # Early stopping (validation runs, check if val_loss improved)
+        # Checkpoint selection and early stopping use the configured validation metric.
         if (epoch + 1) % config['validation']['val_interval'] == 0:
             val_loss = val_metrics['total_loss']
-            # Early stopping (only if val_loss is valid, not NaN)
-            if not np.isnan(val_loss) and val_loss < best_val_loss:
-                best_val_loss = val_loss
+            if np.isfinite(val_loss):
+                best_val_loss = min(best_val_loss, val_loss)
+            score = -val_loss if selection_metric == 'val_loss' else val_metrics['mAP50_95']
+            if np.isfinite(score) and score > best_selection_score:
+                best_selection_score = score
                 patience_counter = 0
 
                 # Save best model
@@ -1678,7 +1446,10 @@ def train_faster_rcnn(
                     best_checkpoint_path = weights_dir / "best.pt"
                     save_checkpoint(best_checkpoint_path, epoch, model, optimizer, lr_scheduler,
                                   best_val_loss, metrics_history, config, ema, fgd_loss)
-                    logger.info(f"Best model saved: {best_checkpoint_path} (val_loss: {val_loss:.4f})")
+                    logger.info(
+                        f"Best model saved: {best_checkpoint_path} "
+                        f"({selection_metric}: {val_metrics['mAP50_95'] if selection_metric == 'map50_95' else val_loss:.4f})"
+                    )
             else:
                 patience_counter += 1
 

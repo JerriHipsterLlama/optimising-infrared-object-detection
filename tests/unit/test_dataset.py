@@ -98,6 +98,26 @@ class TestCAMELDatasetInitialization(unittest.TestCase):
         
         # 3 sequences × 5 images per sequence = 15 images
         self.assertEqual(len(dataset), 15)
+
+    def test_duplicate_numpy_copy_is_not_a_second_frame(self):
+        """Prefer the raster frame used by YOLO while retaining NumPy-only frames."""
+        with tempfile.TemporaryDirectory() as root:
+            images = Path(root) / "images" / "val"
+            labels = Path(root) / "labels_pascal" / "val"
+            images.mkdir(parents=True)
+            labels.mkdir(parents=True)
+            import cv2
+            frame = np.full((256, 336), 128, dtype=np.uint8)
+            cv2.imwrite(str(images / "Seq01_001.png"), frame)
+            np.save(images / "Seq01_001.npy", frame)
+            np.save(images / "Seq01_002.npy", frame)
+            (labels / "Seq01_001.txt").write_text("0 10 20 110 220\n")
+            (labels / "Seq01_002.txt").write_text("0 10 20 110 220\n")
+
+            dataset = CAMELDataset(root_dir=root, split="val", augment=False)
+
+            self.assertEqual(len(dataset), 2)
+            self.assertEqual([path.suffix for path in dataset.image_files], [".png", ".npy"])
     
     def test_missing_images_directory(self):
         """Test error handling when images directory is missing."""

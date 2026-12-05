@@ -32,7 +32,8 @@ training:
   weight_decay: 0.0005
   warmup_epochs: 3
   optimizer: "SGD"
-  patience: 30
+  patience: 50
+  selection_metric: map50_95
   max_grad_norm: 10.0
   accumulation_steps: 1
   ema: true
@@ -65,8 +66,8 @@ logging:
 
 validation:
   val_interval: 1
-  conf_threshold: 0.25
-  iou_threshold: 0.5
+  conf_threshold: 0.25  # Fixed-threshold P/R only; COCO AP uses all model detections.
+  iou_threshold: 0.5   # Fixed-threshold P/R only; COCO AP uses IoU 0.50:0.05:0.95.
 
 export:
   onnx: true

@@ -1,6 +1,7 @@
 # Core ML Framework
 torch==2.9.1
 torchvision==0.24.1
+pycocotools==2.0.11
 
 # YOLO and Model Training
 ultralytics==8.4.7

@@ -63,11 +63,12 @@ class CAMELDataset(Dataset):
         self.image_height = 256
         self.image_width = 336
         
-        # Load image paths (support multiple formats)
-        self.image_files = []
-        for ext in ['.png', '.jpg', '.jpeg', '.npy']:
-            self.image_files.extend(sorted(self.images_dir.glob(f"Seq*{ext}")))
-        self.image_files = sorted(set(self.image_files))  # Remove duplicates
+        # Each frame can have both a raster image and a NumPy copy. Count it once.
+        images_by_stem = {}
+        for ext in ['.jpg', '.jpeg', '.png', '.npy']:
+            for image_path in sorted(self.images_dir.glob(f"Seq*{ext}")):
+                images_by_stem.setdefault(image_path.stem, image_path)
+        self.image_files = [images_by_stem[stem] for stem in sorted(images_by_stem)]
         
         if len(self.image_files) == 0:
             raise ValueError(f"No image files found in {self.images_dir}")
