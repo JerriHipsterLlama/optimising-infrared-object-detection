@@ -89,6 +89,7 @@ def make_adapters(config: Mapping[str, Any]):
         raise ValueError("Faster R-CNN model config must define at least two classes.")
     device = _device(config)
     _precision(config)
+    cached_validation: dict[str, list[tuple[torch.Tensor, dict]]] = {}
 
     def load_model(checkpoint_path: str | Path) -> FasterRCNNWrapper:
         payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
@@ -114,14 +115,34 @@ def make_adapters(config: Mapping[str, Any]):
         runtime = settings.get("runtime", {})
         experiment = settings.get("experiment", {})
         data = settings.get("data", {})
-        dataset = CAMELDataset(
-            str(dataset_root), split=str(data.get("split", "val")), augment=False
-        )
+        split = str(data.get("split", "val"))
+        cache_enabled = bool(settings.get("screening", {}).get("cache_validation_in_ram", False))
+        if cache_enabled and split in cached_validation:
+            dataset = cached_validation[split]
+        else:
+            dataset = CAMELDataset(str(dataset_root), split=split, augment=False)
+            if cache_enabled:
+                max_gib = float(settings.get("screening", {}).get("validation_cache_max_gib", 3))
+                if max_gib <= 0:
+                    raise ValueError("screening.validation_cache_max_gib must be positive")
+                first = dataset[0]
+                estimated_bytes = len(dataset) * first[0].numel() * first[0].element_size()
+                if estimated_bytes > max_gib * 1024**3:
+                    raise MemoryError(
+                        f"Validation images need about {estimated_bytes / 1024**3:.2f} GiB; "
+                        f"increase screening.validation_cache_max_gib or disable RAM caching."
+                    )
+                items = [first]
+                with tqdm(range(1, len(dataset)), desc="Caching validation images", unit="image") as progress:
+                    for index in progress:
+                        items.append(dataset[index])
+                cached_validation[split] = items
+                dataset = items
         loader = DataLoader(
             dataset,
             batch_size=int(experiment.get("batch_size", 1)),
             shuffle=False,
-            num_workers=int(runtime.get("workers", data.get("workers", 0))),
+            num_workers=0 if cache_enabled else int(runtime.get("workers", data.get("workers", 0))),
             collate_fn=collate_fn,
         )
         predictions, targets = [], []

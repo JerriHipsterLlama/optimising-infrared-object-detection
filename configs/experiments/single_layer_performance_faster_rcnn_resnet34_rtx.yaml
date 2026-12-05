@@ -21,6 +21,8 @@ runtime:
 screening:
   warmup: 20
   iterations: 100
+  cache_validation_in_ram: true
+  validation_cache_max_gib: 3
   # COMPLETE ResNet34 candidates from faster_rcnn_resnet34_accuracy_sensitivity.
   layer_patterns:
     - backbone.body.layer2.3.conv1

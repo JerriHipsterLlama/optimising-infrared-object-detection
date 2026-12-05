@@ -3,13 +3,13 @@ param(
     [ValidatePattern('^[A-Za-z_][A-Za-z0-9_.-]*$')]
     [string]$User,
 
-    [string]$RemoteDir = 'Projects/optimising-infrared-object-detection/models/final/clean_split_20261117',
+    [string]$RemoteDir = 'Projects/optimising-infrared-object-detection/models/final/clean_split_20261117_selective_int8',
     [string]$SourceDir
 )
 
 $ErrorActionPreference = 'Stop'
 if (-not $SourceDir) {
-    $SourceDir = Join-Path (Join-Path $PSScriptRoot '../..') 'models/final/clean_split_20261117'
+    $SourceDir = Join-Path (Join-Path $PSScriptRoot '../..') 'models/final/clean_split_20261117_selective_int8'
 }
 $RemoteDir = $RemoteDir.TrimEnd('/')
 if (-not $RemoteDir -or $RemoteDir -notmatch '^[A-Za-z0-9_./-]+$' -or

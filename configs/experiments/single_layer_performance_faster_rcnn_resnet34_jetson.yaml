@@ -21,6 +21,8 @@ runtime:
 screening:
   warmup: 20
   iterations: 100
+  cache_validation_in_ram: true
+  validation_cache_max_gib: 3
   # Four independently pruneable candidates spanning the ResNet34 stages.
   layer_patterns:
     - backbone.body.layer1.2.conv1

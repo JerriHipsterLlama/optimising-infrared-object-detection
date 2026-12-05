@@ -160,6 +160,7 @@ def prepare_precision_onnx(
     *,
     calibration_reader: Any | None = None,
     calibration_method: str = "entropy",
+    op_types_to_quantize: list[str] | None = None,
 ) -> dict[str, Any]:
     """Write an FP32, FP16, or INT8 ONNX graph and conversion metadata."""
 
@@ -250,6 +251,7 @@ def prepare_precision_onnx(
         quant_format=QuantFormat.QDQ,
         activation_type=QuantType.QInt8,
         weight_type=QuantType.QInt8,
+        op_types_to_quantize=op_types_to_quantize,
         calibrate_method=calibration_methods[calibration_method],
         extra_options={"ActivationSymmetric": True, "WeightSymmetric": True, "QuantizeBias": False},
     )
@@ -266,6 +268,7 @@ def prepare_precision_onnx(
         "activation_symmetric": True,
         "weight_symmetric": True,
         "quantize_bias": False,
+        "quantized_op_types": op_types_to_quantize,
         "calibration_method": calibration_method,
         "calibration_source": str(getattr(calibration_reader, "image_dir", "")),
         "calibration_sample_count": sample_count,

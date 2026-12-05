@@ -1,6 +1,6 @@
-# Jetson test-split evaluation
+# Jetson validation and test evaluation
 
-Run one exported ONNX variant per command. The script builds a TensorRT engine **on the Jetson**, runs the C++ executable across the entire test split five times, captures a separate `tegrastats.log` for each repeat, computes detection metrics from those C++ outputs, and writes `results.csv` and `summary.csv`. Engine build failures are recorded in `engine_build.log`. A fresh output directory is required, so previous results cannot be overwritten.
+Run one exported ONNX variant per command. The script builds a TensorRT engine **on the Jetson**, runs the C++ executable across the selected split five times, captures a separate `tegrastats.log` for each repeat, computes detection metrics from those C++ outputs, and writes `results.csv` and `summary.csv`. Engine build failures are recorded in `engine_build.log`. A fresh output directory is required, so previous results cannot be overwritten.
 
 ## Setup on the Jetson
 
@@ -13,20 +13,66 @@ cmake -S deploy/jetson -B build/jetson
 cmake --build build/jetson -j2
 ```
 
-The script requires a `trtexec` version that advertises strongly typed builds; it refuses older weakly typed builds rather than silently mislabelling precision. Strong typing preserves graph types but does not by itself provide a per-layer precision report. The example assumes the transferred model directory is `~/models/research_final_20261114` and the dataset is under `data/camel`. Adjust the dataset paths if needed. Labels must be YOLO format in matching `.txt` files, including empty files for images with no objects.
+The script requires a `trtexec` version that advertises strongly typed builds; it refuses older weakly typed builds rather than silently mislabelling precision. Strong typing preserves graph types but does not by itself provide a per-layer precision report. Labels must be YOLO format in matching `.txt` files, including empty files for images with no objects.
+
+From the Windows worktree, transfer the complete clean-split bundle to a **new or empty** Jetson destination:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\deploy\jetson\copy_models_to_jetson.ps1 -User jetson
+```
+
+From the repository root on the Jetson, define this helper once per shell. Every invocation builds separate Jetson engines and runs five repeats each on validation and test, writing to separate fresh result directories. YOLO `int8` is convolution-only; Faster R-CNN `int8` is mixed precision: INT8 convolutions except the FP32 stem, FP16 Gemm layers and FP32 outputs. Copy the new Faster R-CNN mixed-precision models into their matching variant folders before running.
 
 ```bash
-python3 deploy/jetson/evaluate_detector.py \
-  --onnx "$HOME/models/research_final_20261114/yolov8n/baseline/model_fp32.onnx" \
-  --family yolo \
-  --images data/camel/images/test \
-  --labels data/camel/labels/test \
-  --output runs/jetson_results/yolov8n_baseline_fp32
+run_model() {
+  local family="$1" variant="$2" precision="$3" model_dir filename split
+  case "$family" in
+    yolo) model_dir=yolov8n ;;
+    faster_rcnn) model_dir=faster_rcnn_resnet34 ;;
+    *) echo "Unknown family: $family"; return 1 ;;
+  esac
+  case "$variant" in baseline|pruned|pruned_fgd) ;; *) echo "Unknown variant: $variant"; return 1 ;; esac
+  case "$precision" in
+    fp32|fp16) filename="model_${precision}.onnx" ;;
+    int8) if [ "$family" = yolo ]; then filename=model_int8.onnx; else filename=model_int8_selective.onnx; fi ;;
+    *) echo "Unknown precision: $precision"; return 1 ;;
+  esac
+  for split in val test; do
+    echo "=== $family / $variant / $precision / $split ==="
+    python3 deploy/jetson/evaluate_detector.py \
+      --onnx "./models/final/clean_split_20261117_selective_int8/$model_dir/$variant/$filename" \
+      --family "$family" --images "./data/camel/images/$split" --labels "./data/camel/labels/$split" \
+      --runner ./build/jetson/jetson_benchmark --interval-ms 100 --repeats 5 \
+      --output "./runs/jetson_results/clean_split_selective_int8/$split/$model_dir/$variant/$precision" \
+      || { echo "FAILED: $family / $variant / $precision / $split"; return 1; }
+  done
+}
+
+run_model yolo baseline fp32
+run_model yolo baseline fp16
+run_model yolo baseline int8
+run_model yolo pruned fp32
+run_model yolo pruned fp16
+run_model yolo pruned int8
+run_model yolo pruned_fgd fp32
+run_model yolo pruned_fgd fp16
+run_model yolo pruned_fgd int8
+run_model faster_rcnn baseline fp32
+run_model faster_rcnn baseline fp16
+run_model faster_rcnn baseline int8
+run_model faster_rcnn pruned fp32
+run_model faster_rcnn pruned fp16
+run_model faster_rcnn pruned int8
+run_model faster_rcnn pruned_fgd fp32
+run_model faster_rcnn pruned_fgd fp16
+run_model faster_rcnn pruned_fgd int8
 ```
 
 For Faster R-CNN, use `--family faster_rcnn`, select its ONNX path (for example `faster_rcnn_resnet34/pruned/model_int8_selective.onnx`) and a distinct output directory. Repeat the command for each model and precision you intend to compare. `--repeats` defaults to 5, `--warmup` to 20, and `--interval-ms` to 100 (10 Hz). An explicit `--interval-ms` overrides the default.
 
 Each run retains raw tensor files, benchmark JSON, runner log and `tegrastats.log`. `provenance.json` records the ONNX, engine and runner hashes, paths, package versions, settings and engine-build command. `results.csv` has one row per repeat, including failures; `summary.csv` has the mean and sample standard deviation over completed repeats and reports how many completed. Raw outputs can consume considerable disk space, especially across all models and repeats.
+
+The Faster R-CNN `model_int8_selective.onnx` files in the clean-split bundle use mixed precision: the stem convolution is FP32, other selected convolutions use symmetric INT8 Q/DQ, and the four Gemm layers use FP16 weights and computations with FP32 outputs. Export provenance records the selected nodes and calibration data. The ONNX export also moves two empty-box NMS branches to the graph top level for TensorRT compatibility. These graph-level precision boundaries do not replace a TensorRT engine layer inspection, and successful engine construction does not establish detection accuracy.
 
 ## Interpreting the results
 

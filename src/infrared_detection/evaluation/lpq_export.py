@@ -276,6 +276,8 @@ def run_lpq_export(
             "candidate_id": row["candidate_id"],
             "precision": row["precision"],
         }
+        if row['precision'] == 'int8' and str(config.get('model', {}).get('architecture', '')).startswith('faster_rcnn'):
+            row['provenance']['conversion_revision'] = 'faster_rcnn_int8_fp16_gemm_nms_v1'
     if dry_run:
         return rows
 
@@ -448,10 +450,15 @@ def _convert_precision_onnx(
             calibration_split=str(calibration_split) if calibration_split is not None else None,
             preprocessing=str(quantization.get("preprocessing", "letterbox")),
         )
+    if precision == 'int8' and str(config.get('model', {}).get('architecture', '')).startswith('faster_rcnn'):
+        from infrared_detection.compression.quantization.faster_rcnn_mixed import prepare_faster_rcnn_mixed
+
+        return prepare_faster_rcnn_mixed(source, output, reader, calibration_method)
     return prepare_precision_onnx(
         source,
         output,
         precision,
         calibration_reader=reader,
         calibration_method=calibration_method,
+        op_types_to_quantize=["Conv"] if precision == "int8" else None,
     )
