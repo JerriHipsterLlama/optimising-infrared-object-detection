@@ -830,7 +830,9 @@ def find_last_checkpoint(checkpoint_dir: Path) -> Path:
 
         return max(epoch_checkpoints, key=get_epoch_num)
 
-    return None
+    # Training can be interrupted before the first periodic checkpoint.
+    best_checkpoint = weights_dir / "best.pt"
+    return best_checkpoint if best_checkpoint.exists() else None
 
 
 def get_next_run_dir(base_dir: Path, name: str = 'train') -> Path:

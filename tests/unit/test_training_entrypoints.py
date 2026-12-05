@@ -137,6 +137,21 @@ def test_faster_rcnn_training_uses_configured_checkpoint_root():
     assert resolve_checkpoint_root(config) == Path("artifacts/checkpoints/resnet34")
 
 
+def test_faster_rcnn_resume_uses_best_before_first_periodic_checkpoint(tmp_path):
+    from infrared_detection.models.faster_rcnn.training import find_last_checkpoint
+
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    best = weights / "best.pt"
+    best.touch()
+
+    assert find_last_checkpoint(tmp_path) == best
+
+    periodic = weights / "epoch4.pt"
+    periodic.touch()
+    assert find_last_checkpoint(tmp_path) == periodic
+
+
 def test_faster_rcnn_training_module_can_serialize_saved_config(tmp_path):
     from infrared_detection.models.faster_rcnn import training as faster_rcnn_training
 
