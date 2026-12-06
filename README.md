@@ -1,6 +1,8 @@
 # Infrared Object Detection Research Pipeline
 
-This repository screens and compresses infrared object-detection models for evaluation on an NVIDIA Jetson Orin Nano. The active compression matrix produces FP32, FP16, and INT8 ONNX artifacts; Focal and Global Knowledge Distillation are deferred to a later stage.
+This repository screens and compresses infrared object-detection models for evaluation on an NVIDIA Jetson Orin Nano. Its compression workflows produce FP32, FP16, and INT8 ONNX artifacts. The active YOLO final-model run also trains Focal and Global Knowledge Distillation (FGD) students.
+
+The current YOLO training, size-selection, FGD, and export workflow is recorded in [the aligned_coco_20261205 runbook](research_runs/aligned_coco_20261205/README.md).
 
 ## Setup
 

@@ -1,0 +1,77 @@
+# FGD adaptation: CAMEL and YOLOv8 differ from the paper's COCO/MMDetection setup.
+model:
+  name: "runs/experiments/cluster_pruning_yolov8n_clean_split_candidates_final/cluster-8-ratio-0.57/pruned_cluster8_ratio0.57.pt"
+  pretrained: true
+  img_size: 352
+  device: 0
+
+distillation:
+  enabled: true
+  teacher_checkpoint: "models/checkpoints/yolov8m/aligned_coco_20261205/weights/best.pt"
+  temperature: 0.5
+  weights:
+    alpha_fgd: 0.0016
+    beta_fgd: 0.0008
+    gamma_fgd: 0.008
+    lambda_fgd: 0.000008
+
+training:
+  epochs: 24
+  batch_size: 8
+  seed: 7
+  learning_rate: 0.02
+  lr_schedule: paper_step
+  momentum: 0.9
+  weight_decay: 0.0001
+  warmup_epochs: 0.206185567  # Approximately 500 batches at 19,400 images and batch size 8.
+  optimizer: SGD
+  patience: 0
+  num_workers: 1
+  ema: true
+  ema_tau: 0.999
+
+data:
+  dataset_path: "data/camel"
+  train_split: train
+  val_split: val
+  test_split: test
+  num_workers: 1
+  pin_memory: true
+  nc: 4
+  names: [person, bicycle, vehicle, dog]
+
+augmentation:
+  degrees: 15.0
+  hsv_h: 0.0
+  hsv_v: 0.4
+  hsv_s: 0.0
+  translate: 0.1
+  scale: 0.5
+  fliplr: 0.5
+  flipud: 0.0
+  erasing: 0
+  mosaic: 1.0
+
+checkpoint:
+  save_interval: 5
+  resume_from: runs/experiments/fgd_yolov8n_aligned_coco_20261205_70
+  save_best: true
+  save_last: true
+
+logging:
+  log_file: runs/experiments/fgd_yolov8n_aligned_coco_20261205_70/train.log
+  log_interval: 10
+  save_metrics: true
+  metrics_file: runs/experiments/fgd_yolov8n_aligned_coco_20261205_70/metrics.json
+  tensorboard: false
+
+validation:
+  val_interval: 1
+  conf_threshold: 0.25
+  iou_threshold: 0.6
+
+export:
+  onnx: true
+  onnx_opset: 14
+  onnx_path: runs/experiments/fgd_yolov8n_aligned_coco_20261205_70/model.onnx
+  tensorrt: false
