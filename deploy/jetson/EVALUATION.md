@@ -1,5 +1,7 @@
 # Jetson validation and test evaluation
 
+The current five-variant YOLOv8n matrix is launched by `deploy/jetson/run_yolov8n_aligned_coco_20261205.sh` and documented in `research_runs/aligned_coco_20261205/README.md`. The older helper below applies to the `clean_split_20261117_selective_int8` package.
+
 Run one exported ONNX variant per command. The script builds a TensorRT engine **on the Jetson**, runs the C++ executable across the selected split five times, captures a separate `tegrastats.log` for each repeat, computes detection metrics from those C++ outputs, and writes `results.csv` and `summary.csv`. Engine build failures are recorded in `engine_build.log`. A fresh output directory is required, so previous results cannot be overwritten.
 
 ## Setup on the Jetson

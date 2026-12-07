@@ -92,3 +92,20 @@ pruned_fgd_70/{model.pt,model_fp32.onnx,model_fp16.onnx,model_int8.onnx,lpq_mani
 ```
 
 The final `manifest.json` contains the source checkpoint, teacher hash, pruning ratio, requested target, achieved FP32 fraction, and hashes and byte sizes for every exported precision. `COMPLETE YOLO final exports` in the finalizer log and a readable final manifest are the completion signals. A generated ONNX file alone is not evidence of Jetson compatibility or accuracy. Copy the ONNX files to the Jetson and build TensorRT engines on the device for deployment evaluation; record those tests separately.
+
+## Jetson inference matrix
+
+The finalizer completed on 2026-12-07 at 00:47 SAST. The package contains all five variants and all 15 ONNX files. Their local and transferred Jetson copies were checked against the final manifest's SHA-256 hashes. The package was copied to the same relative path on the Jetson, `models/final/aligned_coco_20261205/yolov8n/`. The Jetson's ResNet34 sensitivity process had finished before latency testing began, avoiding overlap between those workloads.
+
+The Jetson driver is `deploy/jetson/run_yolov8n_aligned_coco_20261205.sh`. It uses the repository's `.venv`, the existing native benchmark runner, and `deploy/jetson/evaluate_detector.py`. For each of the five variants and three precisions, it evaluates both validation and test splits with five repeats, 20 warmups, and 100 ms `tegrastats` sampling. TensorRT engines are built on the Jetson from each ONNX file. It writes to `runs/jetson_results/aligned_coco_20261205/<split>/yolov8n/<variant>/<precision>/`, and skips a previous result only when its summary confirms all five repeats completed. An incomplete output directory causes the driver to stop so it cannot silently overwrite partial evidence.
+
+The background run was started on the Jetson at 2026-12-07 06:52 SAST:
+
+```bash
+cd /home/jetson/Projects/optimising-infrared-object-detection
+mkdir -p runs/jetson_results/aligned_coco_20261205
+nohup bash deploy/jetson/run_yolov8n_aligned_coco_20261205.sh \
+  > runs/jetson_results/aligned_coco_20261205/driver.log 2>&1 < /dev/null &
+```
+
+Read `driver.log` for `START` and `COMPLETE` per combination. `COMPLETE YOLO Jetson matrix` is written only after all 30 validation/test combinations complete. Each combination retains its own engine build log, provenance, repeat results, summary, and raw runner output. The evaluator's `provenance.json` records engine and runner hashes. Do not interpret these Jetson mAP or latency results until their individual summaries show completed repeats and the benchmark preprocessing and power mode are accounted for as described in `deploy/jetson/EVALUATION.md`.
