@@ -1,0 +1,31 @@
+model:
+  architecture: faster_rcnn_resnet34
+  checkpoint: artifacts/checkpoints/faster_rcnn_resnet34/aligned_coco_20261205/weights/best.pt
+  config: configs/models/faster_rcnn_resnet34.yaml
+data:
+  dataset_root: data/camel
+runtime:
+  device: "0"
+pruning:
+  # Passed both 0.04-drop limits at 50% in the aligned COCO sensitivity sweep.
+  candidate_layers:
+    - backbone.body.layer1.0.conv1
+    - backbone.body.layer1.1.conv1
+    - backbone.body.layer1.2.conv1
+    - backbone.body.layer2.1.conv1
+    - backbone.body.layer2.2.conv1
+    - backbone.body.layer3.0.conv1
+    - backbone.body.layer3.1.conv1
+    - backbone.body.layer3.2.conv1
+    - backbone.body.layer3.3.conv1
+    - backbone.body.layer3.5.conv1
+    - backbone.body.layer4.0.conv1
+  # Provisional until the filterwise Jetson sweep is analysed.
+  cluster_size: 8
+  prune_ratios: [0.5]
+  importance: minimum_weight
+export:
+  onnx: true
+experiment:
+  output_dir: runs/experiments/cluster_pruning_faster_rcnn_resnet34_aligned_coco
+  image_size: 336
